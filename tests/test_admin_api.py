@@ -68,7 +68,7 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
         }
         self.rarity_ids = rarities
         self.item = await self.store.create_item(
-            self.pool["id"], "card", "测试卡", rarities["R"]
+            self.pool["id"], "card", "测试卡", rarities["普卡"]
         )
 
     async def asyncTearDown(self) -> None:
@@ -95,10 +95,10 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(created["status"], "open")
 
         updated = await self.admin.update_pool(
-            created["id"], {"name": "改名", "multi_cost": 180}
+            created["id"], {"name": "改名", "sort_order": 3}
         )
         self.assertEqual(updated["name"], "改名")
-        self.assertEqual(updated["multi_cost"], 180)
+        self.assertEqual(updated["sort_order"], 3)
 
         with self.assertRaises(GachaAdminError) as ctx:
             await self.admin.update_pool(created["id"], {"status": "hidden"})
@@ -119,8 +119,8 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
                     "id": self.item["id"],
                     "key": self.item["key"],
                     "name": self.item["name"],
-                    "rarity_key": "R",
-                    "rarity_name": "R",
+                    "rarity_key": "普卡",
+                    "rarity_name": "普卡",
                     "level": 1,
                 }
             ],
@@ -145,14 +145,14 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
         result = await self.admin.replace_rarities(
             self.pool["id"],
             [
-                {"key": "R", "name": "普通", "level": 1, "weight": 90},
+                {"key": "普卡", "name": "普卡", "level": 1, "weight": 90},
                 {"key": "SR", "name": "稀有", "level": 2, "weight": 10},
             ],
         )
         self.assertEqual(
-            [rarity["key"] for rarity in result], ["R", "SR"]
+            [rarity["key"] for rarity in result], ["普卡", "SR"]
         )
-        # R 下已有藏品：从清单里去掉 R 的整体替换必须被拒绝
+        # 普卡下已有藏品：从清单里去掉普卡的整体替换必须被拒绝
         with self.assertRaises(GachaAdminError) as ctx:
             await self.admin.replace_rarities(
                 self.pool["id"],
@@ -169,9 +169,9 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_item_crud(self):
         created = await self.admin.create_item(
             self.pool["id"],
-            {"key": "card2", "name": "第二张", "rarity_id": self.rarity_ids["SR"]},
+            {"key": "card2", "name": "第二张", "rarity_id": self.rarity_ids["特普"]},
         )
-        self.assertEqual(created["rarity_key"], "SR")
+        self.assertEqual(created["rarity_key"], "特普")
         updated = await self.admin.update_item(
             created["id"], {"weight": 5, "enabled": False}
         )
@@ -191,7 +191,7 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(GachaAdminError):
             await self.admin.create_item(
                 self.pool["id"],
-                {"key": "card", "name": "重名", "rarity_id": self.rarity_ids["R"]},
+                {"key": "card", "name": "重名", "rarity_id": self.rarity_ids["普卡"]},
             )
         # 已发出后不可删
         await self.store.apply_draw(
@@ -202,8 +202,8 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
                     "id": self.item["id"],
                     "key": self.item["key"],
                     "name": self.item["name"],
-                    "rarity_key": "R",
-                    "rarity_name": "R",
+                    "rarity_key": "普卡",
+                    "rarity_name": "普卡",
                     "level": 1,
                 }
             ],
@@ -276,7 +276,7 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
         listed = await self.store.list_items(pool["id"])
         self.assertEqual(listed["total"], 3)
         first = listed["items"][0]
-        self.assertEqual(first["rarity_key"], "R")  # 默认最低稀有度
+        self.assertEqual(first["rarity_key"], "普卡")  # 默认最低稀有度
         self.assertEqual(first["image"], f"images/luotianyi/{first['key']}.png")
         copied = self._tmpdir / "images" / "luotianyi" / f"{first['key']}.png"
         self.assertTrue(copied.is_file())
@@ -365,8 +365,8 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
                     "id": self.item["id"],
                     "key": self.item["key"],
                     "name": self.item["name"],
-                    "rarity_key": "R",
-                    "rarity_name": "R",
+                    "rarity_key": "普卡",
+                    "rarity_name": "普卡",
                     "level": 1,
                 }
             ],

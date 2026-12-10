@@ -129,8 +129,6 @@ class GachaAdminAPI:
                 fields["name"],
                 description=fields.get("description", ""),
                 single_cost=fields.get("single_cost", 10),
-                multi_cost=fields.get("multi_cost"),
-                multi_size=fields.get("multi_size", 10),
                 sort_order=fields.get("sort_order", 0),
                 status=fields.get("status", POOL_CLOSED),
             )
@@ -389,8 +387,6 @@ class GachaAdminAPI:
                 pool_name,
                 description=description,
                 single_cost=int(manifest.get("single_cost") or 10),
-                multi_cost=manifest.get("multi_cost"),
-                multi_size=int(manifest.get("multi_size") or 10),
                 sort_order=int(manifest.get("sort_order") or 0),
                 status=POOL_CLOSED,
                 rarities=manifest.get("rarities") or None,

@@ -42,6 +42,7 @@ class FakeEvent:
         self.message_str = message_str
         self._sender_id = sender_id
         self._umo = umo
+        self.sent_chains = []
 
     def get_sender_id(self):
         return self._sender_id
@@ -62,11 +63,18 @@ class FakeEvent:
     def is_admin(self):
         return False
 
+    def get_self_id(self):
+        return "88888"
+
     def plain_result(self, text):
         return FakeResult(text)
 
     def image_result(self, image):
         return FakeResult(f"[图片:{image}]")
+
+    async def send(self, message_chain):
+        """聊天记录直发入口（记录下来供断言）。"""
+        self.sent_chains.append(message_chain)
 
 
 class FakePlatformMeta:
@@ -194,8 +202,6 @@ class GachaPointsIntegrationTest(unittest.IsolatedAsyncioTestCase):
             "demo",
             "测试池",
             single_cost=10,
-            multi_cost=90,
-            multi_size=10,
             status="open",
         )
         rarities = {
@@ -203,7 +209,7 @@ class GachaPointsIntegrationTest(unittest.IsolatedAsyncioTestCase):
             for rarity in await store.list_rarities(pool["id"])
         }
         await store.create_item(
-            pool["id"], "card", "测试卡", rarities["R"], image="images/demo/card.png"
+            pool["id"], "card", "测试卡", rarities["普卡"], image="images/demo/card.png"
         )
         return points_plugin, gacha
 
@@ -237,6 +243,33 @@ class GachaPointsIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bag["total"], 1)
         draw = await gacha.store.get_draw(bag["items"][0]["draw_id"])
         self.assertEqual(draw["payment_status"], "settled")
+
+    async def test_count_draw_deducts_points_times_count(self):
+        points, gacha = await self.build_plugins(points=100)
+        event = FakeEvent("抽卡 3")
+        texts = await collect(gacha.cmd_draw, event)
+        # 多抽通过聊天记录发送，不走普通文本
+        self.assertEqual(texts, [])
+        self.assertTrue(event.sent_chains)
+        # 扣分：100 - 30（单抽价 × 次数）
+        self.assertEqual(
+            await points.points_api.get_points("aiocqhttp:10001"), 70
+        )
+        ledger = points.ledger
+        data = await ledger.list(key="aiocqhttp:10001", page_size=50)
+        gacha_entries = [
+            entry for entry in data["items"] if entry["reason"] == "gacha_draw"
+        ]
+        reserve = next(
+            entry for entry in gacha_entries if entry["kind"] == "reserve"
+        )
+        self.assertEqual(reserve["reserved_delta"], 30)
+        commit = next(
+            entry for entry in gacha_entries if entry["kind"] == "commit"
+        )
+        self.assertEqual(commit["delta"], -30)
+        bag = await gacha.store.inventory("aiocqhttp:10001")
+        self.assertEqual(bag["total"], 3)
 
     async def test_draw_insufficient_points(self):
         points, gacha = await self.build_plugins(points=5)

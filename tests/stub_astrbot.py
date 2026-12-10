@@ -28,6 +28,59 @@ class MessageChain:
         return self
 
 
+class Plain:
+    """文本消息段桩。"""
+
+    type = "plain"
+
+    def __init__(self, text: str = "") -> None:
+        self.text = str(text)
+
+
+class Image:
+    """图片消息段桩（对齐真实组件的构造方式）。"""
+
+    type = "image"
+
+    def __init__(self, file: str = "", **_) -> None:
+        self.file = file
+        self.url = ""
+        self.path = ""
+
+    @staticmethod
+    def fromFileSystem(path) -> Image:
+        image = Image()
+        image.path = str(path)
+        image.file = Path(path).resolve().as_uri()
+        return image
+
+    @staticmethod
+    def fromURL(url: str) -> Image:
+        image = Image(file=url)
+        image.url = url
+        return image
+
+
+class Node:
+    """合并转发单节点桩（真实组件为 ``Node(content, **_)``）。"""
+
+    type = "node"
+
+    def __init__(self, content=None, **_) -> None:
+        self.content = list(content or [])
+        self.name = str(_.get("name", ""))
+        self.uin = str(_.get("uin", "0"))
+
+
+class Nodes:
+    """合并转发消息桩。"""
+
+    type = "nodes"
+
+    def __init__(self, nodes=None, **_) -> None:
+        self.nodes = list(nodes or [])
+
+
 class Context:
     """插件上下文桩。"""
 
@@ -138,6 +191,12 @@ def install() -> None:
     event.MessageChain = MessageChain
     event.__path__ = []
 
+    components = types.ModuleType("astrbot.api.message_components")
+    components.Plain = Plain
+    components.Image = Image
+    components.Node = Node
+    components.Nodes = Nodes
+
     star = types.ModuleType("astrbot.api.star")
     star.Context = Context
     star.Star = Star
@@ -160,6 +219,7 @@ def install() -> None:
         "astrbot": astrbot,
         "astrbot.api": api,
         "astrbot.api.event": event,
+        "astrbot.api.message_components": components,
         "astrbot.api.star": star,
         "astrbot.api.web": web,
         "astrbot.core": core,
@@ -171,6 +231,7 @@ def install() -> None:
     astrbot.api = api
     astrbot.core = core
     api.event = event
+    api.message_components = components
     api.star = star
     api.web = web
     core.utils = core_utils

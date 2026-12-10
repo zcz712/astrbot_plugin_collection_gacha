@@ -3,7 +3,7 @@
 表结构：
 
 - ``pools``      卡池（一个卡池就是一套收藏集），含价格与开放状态；
-- ``rarities``   池内稀有度（R/SR/SSR/…），``(pool_id, key)`` 唯一；
+- ``rarities``   池内稀有度（普卡/特普/…），``(pool_id, key)`` 唯一；
 - ``items``      藏品定义，权重留空表示同稀有度内均分；
 - ``instances``  持有记录：每抽到一次写一条，转赠即换主；
 - ``draws``      抽卡记录，跟踪积分支付状态（held/settled/commit_failed/revoked）；
@@ -39,10 +39,10 @@ SOURCE_DRAW = "draw"
 SOURCE_GRANT = "grant"
 
 DEFAULT_RARITY_PRESETS: tuple[dict[str, Any], ...] = (
-    {"key": "R", "name": "R", "level": 1, "weight": 60},
-    {"key": "SR", "name": "SR", "level": 2, "weight": 30},
-    {"key": "SSR", "name": "SSR", "level": 3, "weight": 9},
-    {"key": "UR", "name": "UR", "level": 4, "weight": 1},
+    {"key": "普卡", "name": "普卡", "level": 1, "weight": 60},
+    {"key": "特普", "name": "特普", "level": 2, "weight": 30},
+    {"key": "小隐藏", "name": "小隐藏", "level": 3, "weight": 9},
+    {"key": "大隐藏", "name": "大隐藏", "level": 4, "weight": 1},
 )
 
 _SCHEMA = """
@@ -53,8 +53,6 @@ CREATE TABLE IF NOT EXISTS pools (
     description TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'closed',
     single_cost INTEGER NOT NULL DEFAULT 10,
-    multi_cost INTEGER,
-    multi_size INTEGER NOT NULL DEFAULT 10,
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -227,8 +225,6 @@ class GachaStore:
             "description": row["description"],
             "status": row["status"],
             "single_cost": row["single_cost"],
-            "multi_cost": row["multi_cost"],
-            "multi_size": row["multi_size"],
             "sort_order": row["sort_order"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -241,8 +237,6 @@ class GachaStore:
         name: str,
         description: str,
         single_cost: int,
-        multi_cost: int | None,
-        multi_size: int,
         sort_order: int,
         status: str,
         rarities: list[dict[str, Any]] | None,
@@ -256,9 +250,8 @@ class GachaStore:
                 cursor = conn.execute(
                     """
                     INSERT INTO pools (key, name, description, status, single_cost,
-                                       multi_cost, multi_size, sort_order,
-                                       created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       sort_order, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         key,
@@ -266,8 +259,6 @@ class GachaStore:
                         description,
                         status,
                         single_cost,
-                        multi_cost,
-                        multi_size,
                         sort_order,
                         moment,
                         moment,
@@ -302,13 +293,11 @@ class GachaStore:
         *,
         description: str = "",
         single_cost: int = 10,
-        multi_cost: int | None = None,
-        multi_size: int = 10,
         sort_order: int = 0,
         status: str = POOL_CLOSED,
         rarities: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """新建卡池；默认赠送 R/SR/SSR/UR 四档稀有度，默认关闭。"""
+        """新建卡池；默认赠送 普卡/特普/小隐藏/大隐藏 四档稀有度，默认关闭。"""
         async with self._lock:
             return await asyncio.to_thread(
                 self._create_pool_sync,
@@ -316,8 +305,6 @@ class GachaStore:
                 name=str(name).strip(),
                 description=str(description or "").strip(),
                 single_cost=_clamp_int(single_cost, 10, 0, 10**9),
-                multi_cost=_as_optional_int(multi_cost),
-                multi_size=_clamp_int(multi_size, 10, 1, 100),
                 sort_order=_clamp_int(sort_order, 0, -(10**6), 10**6),
                 status=status if status in (POOL_OPEN, POOL_CLOSED) else POOL_CLOSED,
                 rarities=rarities,
@@ -359,8 +346,6 @@ class GachaStore:
             "description",
             "status",
             "single_cost",
-            "multi_cost",
-            "multi_size",
             "sort_order",
         }
         updates = {key: value for key, value in fields.items() if key in allowed}

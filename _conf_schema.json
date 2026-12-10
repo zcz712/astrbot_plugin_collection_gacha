@@ -2,21 +2,14 @@
   "image_send_mode": {
     "type": "string",
     "description": "抽卡发图方式",
-    "hint": "best=单抽发图、十连只发最高稀有度一张；all=每次抽卡发全部图片（十连会连发多张）；none=只发文字结果。",
+    "hint": "影响抽卡结果的配图：发图=单抽配图，多次抽卡只在聊天记录里配最高稀有度一张；全部发图=每次抽卡的图片都发（多次抽卡时聊天记录里每张一个节点）；不发图=只有文字。",
     "default": "best",
-    "options": [
-      {
-        "label": "发图（十连发最高稀有度）",
-        "value": "best"
-      },
-      {
-        "label": "全部发图",
-        "value": "all"
-      },
-      {
-        "label": "不发图",
-        "value": "none"
-      }
+    "options": ["best", "all", "none"],
+    "labels": ["发图", "全部发图", "不发图"],
+    "subtitles": [
+      "多次抽卡只配最高稀有度一张",
+      "每次抽卡的图片都发",
+      "只发文字结果"
     ]
   },
   "draw_cooldown_seconds": {

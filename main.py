@@ -5,7 +5,8 @@
 功能概览：
 
 - 一个卡池就是一套收藏集：卡片按稀有度与权重随机抽取，允许重复、可转赠；
-- 用户指令：卡池、抽卡（单抽/十连）、图鉴、背包、转赠（两步确认）；
+- 用户指令：卡池、抽卡 [卡池] [次数]（1-10）、图鉴、背包、转赠（两步确认）；
+  列表与多次抽卡结果优先用合并转发（聊天记录）发送，不支持时回退为文本；
 - 管理员指令：卡池列表 / 开关、藏品发放 / 回收、背包查看、禁抽 / 解禁；
   卡池、藏品与权重的完整编辑在「积分中心」面板完成；
 - 计费走「积分中心」的预留 → 写卡 → 结算状态机；写卡失败自动释放预留，
@@ -29,6 +30,7 @@ from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.message_components import Image, Node, Nodes, Plain
 from astrbot.api.star import Context, Star
 
 try:  # 正常安装时，AstrBot 以 data.plugins.<插件名>.main 的方式导入
@@ -39,8 +41,10 @@ try:  # 正常安装时，AstrBot 以 data.plugins.<插件名>.main 的方式导
         PointsClientError,
     )
     from .pools import (
+        MAX_DRAW_TIMES,
         GachaValidationError,
         draw_cost,
+        parse_draw_args,
         probability_table,
         roll,
     )
@@ -60,8 +64,10 @@ except ImportError:  # 测试环境直接以顶层模块导入
         PointsClientError,
     )
     from pools import (
+        MAX_DRAW_TIMES,
         GachaValidationError,
         draw_cost,
+        parse_draw_args,
         probability_table,
         roll,
     )
@@ -74,7 +80,12 @@ except ImportError:  # 测试环境直接以顶层模块导入
         resolve_data_dir,
     )
 
-DRAW_SINGLE_TIMES = 1
+# 合并转发（聊天记录）目前只有 OneBot v11（aiocqhttp）适配器支持
+FORWARD_PLATFORMS = {"aiocqhttp"}
+NODE_TITLE_MAX = 40
+"""聊天记录节点外显名字的最大长度。"""
+COLLECTION_NODE_LINES = 20
+"""图鉴单个节点里最多列出的藏品行数，超出自动拆成多个节点。"""
 
 # 「重复（第 N 份）」与稀有度标记的渲染
 NEW_MARK = "✨ NEW"
@@ -84,9 +95,37 @@ AT_NICK_RE = re.compile(r"[@＠][^@＠\s]*[\(（](\d{5,16})[\)）]")
 AT_DIGIT_RE = re.compile(r"[@＠](\d{5,16})")
 
 USAGE = (
-    "🎴 用法：抽卡 [卡池] [单抽|十连]\n"
-    "也可以直接发「单抽」或「十连」；只有一个开放卡池时可以不写卡池名。"
+    "🎴 用法：抽卡 [卡池] [次数]\n"
+    "次数 1-10，不写默认 1 次；只有一个开放卡池时可以不写卡池名。"
 )
+DRAW_HINT = f"抽卡 [卡池] [次数]，可一次连抽 1-{MAX_DRAW_TIMES} 次"
+
+
+class DrawOutcome:
+    """一次抽卡指令的结果：``error`` 非空表示失败提示，否则携带成功数据。"""
+
+    __slots__ = ("pool", "draw", "cost", "warning", "times", "error")
+
+    def __init__(
+        self,
+        *,
+        pool: dict[str, Any] | None = None,
+        draw: dict[str, Any] | None = None,
+        cost: int = 0,
+        warning: str = "",
+        times: int = 1,
+        error: str = "",
+    ) -> None:
+        self.pool = pool
+        self.draw = draw
+        self.cost = cost
+        self.warning = warning
+        self.times = times
+        self.error = error
+
+    @property
+    def results(self) -> list[dict[str, Any]]:
+        return (self.draw or {}).get("results", [])
 
 
 class CollectionGachaPlugin(Star):
@@ -255,6 +294,63 @@ class CollectionGachaPlugin(Star):
             return False
 
     # ------------------------------------------------------------------
+    # 聊天记录（合并转发）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _node_title(title: str) -> str:
+        """节点外显名字：取标题首行，超长截断。"""
+        stripped = title.strip()
+        first_line = stripped.splitlines()[0].strip() if stripped else ""
+        if not first_line:
+            return "…"
+        if len(first_line) > NODE_TITLE_MAX:
+            return first_line[:NODE_TITLE_MAX] + "…"
+        return first_line
+
+    @staticmethod
+    def _image_component(resolved: str):
+        if resolved.startswith("http"):
+            return Image.fromURL(resolved)
+        return Image.fromFileSystem(resolved)
+
+    async def _send_record(
+        self, event: AstrMessageEvent, nodes: list[tuple[str, str, tuple]]
+    ) -> bool:
+        """把 ``(标题, 正文, 图片字段)`` 节点列表作为聊天记录发送。
+
+        返回是否成功。平台不支持或发送异常时返回 False，调用方回退为文本；
+        不用 ``yield`` 发送是为了在失败时能感知并补发文本。
+        """
+        if not nodes or event.get_platform_name() not in FORWARD_PLATFORMS:
+            return False
+        components = []
+        for title, body, images in nodes:
+            content = []
+            if body:
+                content.append(Plain(body))
+            for image in images:
+                resolved = self.resolve_image(str(image))
+                if resolved:
+                    content.append(self._image_component(resolved))
+            if not content:
+                continue
+            components.append(
+                Node(
+                    uin=str(event.get_self_id() or "0"),
+                    name=self._node_title(title),
+                    content=content,
+                )
+            )
+        if not components:
+            return False
+        try:
+            await event.send(MessageChain([Nodes(components)]))
+            return True
+        except Exception:
+            logger.warning("抽卡：聊天记录发送失败，回退为文本消息。", exc_info=True)
+            return False
+
+    # ------------------------------------------------------------------
     # 用户指令
     # ------------------------------------------------------------------
     @filter.command("卡池")
@@ -264,63 +360,91 @@ class CollectionGachaPlugin(Star):
         if not pools:
             yield event.plain_result("当前没有开放中的卡池，敬请期待。")
             return
-        blocks = []
+        cards = []
         for pool in pools:
             grouped = await self._store.drawables(pool["id"])
-            table = probability_table(grouped)
-            head = (
-                f"🎰 {pool['name']}（{pool['key']}）\n"
-                f"单抽 {pool['single_cost']} 积分"
-            )
-            multi = draw_cost(pool, int(pool["multi_size"] or 10))
-            if int(pool["multi_size"] or 10) > 1:
-                head += f"，十连（{pool['multi_size']} 抽）{multi} 积分"
-            if pool.get("description"):
-                head += f"\n{pool['description']}"
-            lines = [head]
-            if table:
-                summary = "、".join(
-                    f"{rarity['name']} {rarity['share'] * 100:.1f}%"
-                    for rarity in table
-                )
-                lines.append(f"概率：{summary}")
-                top = table[0]["items"][:3]
-                lines.append(
-                    "顶级藏品："
-                    + "、".join(f"{entry['name']}" for entry in top)
-                )
-            else:
-                lines.append("（该卡池还没有可抽取的藏品）")
-            blocks.append("\n".join(lines))
-        yield event.plain_result("\n——————\n".join(blocks))
+            cards.append((pool, probability_table(grouped)))
+        nodes = self._pool_nodes(cards)
+        if await self._send_record(event, nodes):
+            return
+        yield event.plain_result(self._pools_text(cards))
 
-    @filter.command("抽卡", alias={"单抽", "十连"})
-    async def cmd_draw(self, event: AstrMessageEvent):
-        """在开放的卡池里抽卡：抽卡 [卡池] [单抽|十连]。"""
-        text = (event.message_str or "").lstrip()
-        command_times = DRAW_SINGLE_TIMES
-        if text.startswith("十连"):
-            command_times = 0  # 0 = 用卡池的 multi_size
-        payload = self._payload(event, ("抽卡", "单抽", "十连"))
-        words = payload.split()
-        pool_token = ""
-        if words and words[0] in ("单抽", "十连"):
-            if words[0] == "十连":
-                command_times = 0
-            words = words[1:]
-        elif words:
-            pool_token = words[0]
-            words = words[1:]
-        if words and words[0] in ("单抽", "十连"):
-            if words[0] == "十连":
-                command_times = 0
-            words = words[1:]
-        text_result, images = await self._perform_draw(
-            event, pool_token, command_times
+    @staticmethod
+    def _pool_chance_lines(table: list[dict[str, Any]]) -> list[str]:
+        """概率公示与顶级藏品两行；没有可抽藏品时给出提示。"""
+        if not table:
+            return ["（该卡池还没有可抽取的藏品）"]
+        return [
+            "概率："
+            + "、".join(
+                f"{rarity['name']} {rarity['share'] * 100:.1f}%" for rarity in table
+            ),
+            "顶级藏品："
+            + "、".join(entry["name"] for entry in table[0]["items"][:3]),
+        ]
+
+    def _pool_nodes(
+        self, cards: list[tuple[dict[str, Any], list[dict[str, Any]]]]
+    ) -> list[tuple[str, str, tuple]]:
+        """卡池列表的聊天记录节点：首节点目录，之后每个卡池一个节点。"""
+        index_lines = [
+            f"{index}. {pool['name']} · 单抽 {pool['single_cost']} 积分"
+            for index, (pool, _) in enumerate(cards, start=1)
+        ]
+        head_body = "\n".join(
+            [f"当前开放 {len(cards)} 个卡池", *index_lines, DRAW_HINT]
         )
-        yield event.plain_result(text_result)
+        nodes: list[tuple[str, str, tuple]] = [("🎰卡池", head_body, ())]
+        for pool, table in cards:
+            lines = [
+                f"标识 {pool['key']}",
+                f"单抽 {pool['single_cost']} 积分",
+            ]
+            if pool.get("description"):
+                lines.append(str(pool["description"]))
+            lines.extend(self._pool_chance_lines(table))
+            nodes.append((str(pool["name"]), "\n".join(lines), ()))
+        return nodes
+
+    def _pools_text(
+        self, cards: list[tuple[dict[str, Any], list[dict[str, Any]]]]
+    ) -> str:
+        """卡池列表的纯文本回退。"""
+        blocks = []
+        for pool, table in cards:
+            lines = [
+                f"🎰 {pool['name']}（{pool['key']}）",
+                f"单抽 {pool['single_cost']} 积分",
+            ]
+            if pool.get("description"):
+                lines.append(str(pool["description"]))
+            lines.extend(self._pool_chance_lines(table))
+            blocks.append("\n".join(lines))
+        return "\n——————\n".join(blocks) + f"\n{DRAW_HINT}"
+
+    @filter.command("抽卡")
+    async def cmd_draw(self, event: AstrMessageEvent):
+        """在开放的卡池里抽卡：抽卡 [卡池] [次数]，次数 1-10。"""
+        payload = self._payload(event, ("抽卡",))
+        tokens: set[str] = set()
+        for pool in await self._store.list_pools():
+            tokens.add(str(pool["key"]))
+            tokens.add(str(pool["name"]))
+        pool_token, times, error = parse_draw_args(payload.split(), tokens)
+        if error:
+            yield event.plain_result(error)
+            return
+        outcome = await self._perform_draw(event, pool_token, times or 1)
+        if outcome.error:
+            yield event.plain_result(outcome.error)
+            return
+        if outcome.times > 1:
+            nodes = self._draw_nodes(outcome)
+            if await self._send_record(event, nodes):
+                return
+        yield event.plain_result(self._render_draw_text(outcome))
         if self._image_send_mode() != "none":
-            for image in images:
+            for image in self._select_draw_images(outcome.draw):
                 resolved = self.resolve_image(image)
                 if resolved:
                     yield event.image_result(resolved)
@@ -339,10 +463,13 @@ class CollectionGachaPlugin(Star):
         detail = await self._store.collection(pool["id"], key)
         items = detail["items"]
         total = len(items)
-        owned_items = [item for item in items if item["owned"]]
         if not total:
             yield event.plain_result(f"「{pool['name']}」还没有录入藏品。")
             return
+        nodes = self._collection_nodes(str(pool["name"]), items)
+        if await self._send_record(event, nodes):
+            return
+        owned_items = [item for item in items if item["owned"]]
         lines = [f"📖 图鉴「{pool['name']}」：{len(owned_items)}/{total} 种"]
         by_rarity: dict[int, list[dict[str, Any]]] = {}
         for item in items:
@@ -363,6 +490,54 @@ class CollectionGachaPlugin(Star):
             )
         yield event.plain_result("\n".join(lines))
 
+    def _collection_nodes(
+        self, pool_name: str, items: list[dict[str, Any]]
+    ) -> list[tuple[str, str, tuple]]:
+        """图鉴的聊天记录节点：首节点总进度，之后每档一个节点（超行拆分）。"""
+
+        def progress(group: list[dict[str, Any]]) -> tuple[str, int, int]:
+            name = str(group[0]["rarity_name"] or group[0]["rarity_key"])
+            owned = sum(1 for item in group if item["owned"])
+            return name, owned, len(group)
+
+        by_rarity: dict[int, list[dict[str, Any]]] = {}
+        for item in items:
+            by_rarity.setdefault(int(item["level"]), []).append(item)
+        groups = [by_rarity[level] for level in sorted(by_rarity, reverse=True)]
+        progressions = [progress(group) for group in groups]
+        owned_items = [item for item in items if item["owned"]]
+        head_body = "\n".join(
+            [
+                f"已收集 {len(owned_items)}/{len(items)} 种",
+                *(f"{name} {owned}/{total}" for name, owned, total in progressions),
+            ]
+        )
+        nodes: list[tuple[str, str, tuple]] = [
+            (f"📖图鉴「{pool_name}」", head_body, ())
+        ]
+        for group, (name, owned, total) in zip(groups, progressions, strict=True):
+            lines = []
+            for item in group:
+                if item["owned"]:
+                    count = int(item["owned"])
+                    lines.append(
+                        f"{item['name']} ×{count}"
+                        if count > 1
+                        else str(item["name"])
+                    )
+                else:
+                    lines.append(f"？{item['name']}")
+            chunks = [
+                lines[start : start + COLLECTION_NODE_LINES]
+                for start in range(0, len(lines), COLLECTION_NODE_LINES)
+            ]
+            for chunk_index, chunk in enumerate(chunks, start=1):
+                suffix = (
+                    f"（{chunk_index}/{len(chunks)}）" if len(chunks) > 1 else ""
+                )
+                nodes.append((f"{name} {owned}/{total}{suffix}", "\n".join(chunk), ()))
+        return nodes
+
     @filter.command("背包")
     async def cmd_bag(self, event: AstrMessageEvent):
         """查看自己的藏品背包：背包 [页码]。"""
@@ -372,6 +547,17 @@ class CollectionGachaPlugin(Star):
         if payload.isdigit():
             page = max(1, int(payload))
         data = await self._store.inventory(key, page=page, page_size=10)
+        if data["total"]:
+            head = [f"共 {data['total']} 件藏品"]
+            if data["total_pages"] > data["page"]:
+                head.append(f"发送「背包 {data['page'] + 1}」查看下一页")
+            nodes = self._bag_nodes(
+                data,
+                f"🎒背包 第 {data['page']}/{data['total_pages']} 页",
+                head,
+            )
+            if await self._send_record(event, nodes):
+                return
         yield event.plain_result(self._render_bag(data, f"🎒 {key} 的背包"))
 
     @filter.command("转赠")
@@ -450,30 +636,33 @@ class CollectionGachaPlugin(Star):
     # 抽卡核心
     # ------------------------------------------------------------------
     async def _perform_draw(
-        self, event: AstrMessageEvent, pool_token: str, command_times: int
-    ) -> tuple[str, list[str]]:
-        """执行一次抽卡，返回 ``(文字结果, 待发送的图片字段列表)``。"""
+        self, event: AstrMessageEvent, pool_token: str, times: int
+    ) -> DrawOutcome:
+        """执行一次抽卡指令；失败时返回带 ``error`` 的结果，不直接发消息。"""
         key = self._user_key(event)
         pool = await self._resolve_pool(pool_token)
         if pool is None:
             open_pools = await self._store.list_pools(only_open=True)
             if not open_pools:
-                return "当前没有开放中的卡池。", []
-            names = "、".join(pool["name"] for pool in open_pools)
+                return DrawOutcome(error="当前没有开放中的卡池。")
+            names = "、".join(item["name"] for item in open_pools)
             if pool_token:
-                return f"没有找到卡池「{pool_token}」。开放中的卡池：{names}", []
-            return f"有多个开放卡池，请指定：{names}\n{USAGE}", []
+                return DrawOutcome(
+                    error=f"没有找到卡池「{pool_token}」。开放中的卡池：{names}"
+                )
+            return DrawOutcome(error=f"有多个开放卡池，请指定：{names}\n{USAGE}")
 
         if pool["status"] != POOL_OPEN:
-            return f"卡池「{pool['name']}」当前未开放，请稍后再试。", []
+            return DrawOutcome(
+                error=f"卡池「{pool['name']}」当前未开放，请稍后再试。"
+            )
 
         block = await self._store.is_blocked(key)
         if block is not None:
             reason = f"（{block['reason']}）" if block["reason"] else ""
-            return f"你已被禁止抽卡{reason}，请联系管理员。", []
+            return DrawOutcome(error=f"你已被禁止抽卡{reason}，请联系管理员。")
 
-        times = command_times if command_times > 0 else int(pool["multi_size"] or 10)
-        times = max(1, times)
+        times = max(1, min(int(times or 1), MAX_DRAW_TIMES))
         cost = draw_cost(pool, times)
 
         cooldown = self._cooldown_seconds()
@@ -482,36 +671,41 @@ class CollectionGachaPlugin(Star):
             now = time.monotonic()
             if last is not None and now - last < cooldown:
                 remaining = int(cooldown - (now - last)) + 1
-                return f"抽得太快啦，请 {remaining} 秒后再试。", []
+                return DrawOutcome(error=f"抽得太快啦，请 {remaining} 秒后再试。")
             self._last_draw[key] = now
 
         api = self._points.resolve()
         if api is None:
-            return (
-                "抽卡功能依赖「积分中心」插件：请先安装并启用 "
-                "astrbot_plugin_points。",
-                [],
+            return DrawOutcome(
+                error=(
+                    "抽卡功能依赖「积分中心」插件：请先安装并启用 "
+                    "astrbot_plugin_points。"
+                )
             )
         try:
             linked = bool(await self._points.is_linked(PLUGIN_NAME))
         except PointsClientError:
             linked = False
         if not linked:
-            return "本插件尚未链接到积分中心，暂时无法抽卡；请在积分中心面板链接。", []
+            return DrawOutcome(
+                error="本插件尚未链接到积分中心，暂时无法抽卡；请在积分中心面板链接。"
+            )
 
         request_id = f"gacha-{uuid.uuid4().hex}"
         if cost > 0:
             try:
                 await self._points.reserve(key, cost, request_id, reason="gacha_draw")
             except InsufficientPointsError as exc:
-                return (
-                    f"积分不足：本次需要 {cost} 积分，当前可用 {exc.available} 积分。\n"
-                    "发送「签到」可以每天领取积分。",
-                    [],
+                return DrawOutcome(
+                    error=(
+                        f"积分不足：本次需要 {cost} 积分，"
+                        f"当前可用 {exc.available} 积分。\n"
+                        "发送「签到」可以每天领取积分。"
+                    )
                 )
             except PointsClientError as exc:
                 logger.warning("抽卡：预留积分失败：%s", exc)
-                return "积分服务暂时不可用，请稍后再试。", []
+                return DrawOutcome(error="积分服务暂时不可用，请稍后再试。")
 
         try:
             grouped = await self._store.drawables(pool["id"])
@@ -530,7 +724,7 @@ class CollectionGachaPlugin(Star):
                     await self._points.release(
                         request_id, reason="gacha_write_failed"
                     )
-            return f"抽卡失败：{exc}（积分已退回）", []
+            return DrawOutcome(error=f"抽卡失败：{exc}（积分已退回）")
         except Exception:
             logger.exception("抽卡：写入抽卡结果失败，释放预留 %s。", request_id)
             if cost > 0:
@@ -538,7 +732,7 @@ class CollectionGachaPlugin(Star):
                     await self._points.release(
                         request_id, reason="gacha_write_failed"
                     )
-            return "抽卡保存失败，请稍后重试（积分已退回）。", []
+            return DrawOutcome(error="抽卡保存失败，请稍后重试（积分已退回）。")
 
         warning = ""
         if cost > 0:
@@ -556,42 +750,60 @@ class CollectionGachaPlugin(Star):
         else:
             await self._store.set_draw_payment(draw["id"], "settled")
 
-        return self._render_draw_result(pool, draw, cost, warning)
+        return DrawOutcome(
+            pool=pool, draw=draw, cost=cost, warning=warning, times=times
+        )
 
-    def _render_draw_result(
-        self,
-        pool: dict[str, Any],
-        draw: dict[str, Any],
-        cost: int,
-        warning: str,
-    ) -> str:
+    @staticmethod
+    def _draw_line(item: dict[str, Any], index: int) -> str:
+        """一抽结果的清单行（带序号）。"""
+        mark = NEW_MARK if item["new"] else f"重复（第 {item['copy_index']} 份）"
+        rarity = item["rarity_name"] or item["rarity_key"]
+        return (
+            f"{index}. {mark} [{rarity}] {item['name']}（#{item['instance_id']}）"
+        )
+
+    def _draw_nodes(self, outcome: DrawOutcome) -> list[tuple[str, str, tuple]]:
+        """多次抽卡的聊天记录节点：首节点完整清单，之后带图的卡各一个节点。"""
+        results = outcome.results
+        title = f"🎴「{outcome.pool['name']}」{len(results)} 连抽"
+        lines = [self._draw_line(item, index) for index, item in enumerate(results, 1)]
+        if outcome.cost > 0:
+            lines.append(f"本次消耗 {outcome.cost} 积分")
+        if outcome.warning:
+            lines.append(outcome.warning)
+        lines.append("发送「背包」查看藏品，「转赠 编号 @好友」可以送人。")
+        nodes: list[tuple[str, str, tuple]] = [(title, "\n".join(lines), ())]
+        for item in self._select_draw_items(outcome.draw):
+            index = results.index(item) + 1
+            nodes.append((self._draw_line(item, index), "", (str(item["image"]),)))
+        return nodes
+
+    def _render_draw_text(self, outcome: DrawOutcome) -> str:
+        """抽卡结果的纯文本：单抽的正常输出，也是多次抽卡的回退。"""
+        results = outcome.results
         header = (
-            f"🎴 「{pool['name']}」{len(draw['results'])} 连抽结果！"
-            if len(draw["results"]) > 1
-            else f"🎴 「{pool['name']}」抽卡结果！"
+            f"🎴 「{outcome.pool['name']}」{len(results)} 连抽结果！"
+            if len(results) > 1
+            else f"🎴 「{outcome.pool['name']}」抽卡结果！"
         )
         lines = [header]
-        best: dict[str, Any] | None = None
-        for index, item in enumerate(draw["results"], start=1):
-            if best is None or int(item.get("level") or 0) > int(
-                best.get("level") or 0
-            ):
-                best = item
+        for index, item in enumerate(results, start=1):
             mark = NEW_MARK if item["new"] else f"重复（第 {item['copy_index']} 份）"
-            prefix = "" if len(draw["results"]) == 1 else f"{index}. "
+            prefix = "" if len(results) == 1 else f"{index}. "
             lines.append(
                 f"{prefix}{mark} [{item['rarity_name'] or item['rarity_key']}] "
                 f"{item['name']}（#{item['instance_id']}）"
             )
-        if cost > 0:
-            lines.append(f"本次消耗 {cost} 积分")
-        if warning:
-            lines.append(warning)
+        if outcome.cost > 0:
+            lines.append(f"本次消耗 {outcome.cost} 积分")
+        if outcome.warning:
+            lines.append(outcome.warning)
         lines.append("发送「背包」查看藏品，「转赠 编号 @好友」可以送人。")
-        return "\n".join(lines), self._select_draw_images(draw)
+        return "\n".join(lines)
 
-    def _select_draw_images(self, draw: dict[str, Any]) -> list[str]:
-        """按发图模式选出要发送的图片字段：all 全发，best 单抽发图/十连发最高稀有度。"""
+    def _select_draw_items(self, draw: dict[str, Any]) -> list[dict[str, Any]]:
+        """按发图模式选出要配图的结果：all 全选；best 单抽全选、多次只选最高稀有度。"""
         mode = self._image_send_mode()
         if mode == "none":
             return []
@@ -603,7 +815,11 @@ class CollectionGachaPlugin(Star):
         else:
             best = max(results, key=lambda item: int(item.get("level") or 0))
             targets = [best]
-        return [str(item.get("image") or "") for item in targets if item.get("image")]
+        return [item for item in targets if item.get("image")]
+
+    def _select_draw_images(self, draw: dict[str, Any]) -> list[str]:
+        """按发图模式选出要发送的图片字段。"""
+        return [str(item.get("image") or "") for item in self._select_draw_items(draw)]
 
     # ------------------------------------------------------------------
     # 图片解析（真实发送需要 event 上下文，由指令层调用）
@@ -634,6 +850,9 @@ class CollectionGachaPlugin(Star):
         if not pools:
             yield event.plain_result("还没有卡池，请在积分中心面板创建。")
             return
+        nodes = self._pool_list_nodes(pools)
+        if await self._send_record(event, nodes):
+            return
         lines = ["🗂 卡池列表："]
         for pool in pools:
             state = "开放" if pool["status"] == POOL_OPEN else "关闭"
@@ -643,6 +862,30 @@ class CollectionGachaPlugin(Star):
                 f"ID {pool['id']}"
             )
         yield event.plain_result("\n".join(lines))
+
+    def _pool_list_nodes(
+        self, pools: list[dict[str, Any]]
+    ) -> list[tuple[str, str, tuple]]:
+        """卡池列表（管理员）的聊天记录节点：首节点目录，之后每池一个节点。"""
+        open_count = sum(1 for pool in pools if pool["status"] == POOL_OPEN)
+        index_lines = [
+            f"{index}. {pool['name']}"
+            f" [{'开放' if pool['status'] == POOL_OPEN else '关闭'}]"
+            for index, pool in enumerate(pools, start=1)
+        ]
+        head_body = "\n".join(
+            [f"共 {len(pools)} 个卡池，开放 {open_count} 个", *index_lines]
+        )
+        nodes: list[tuple[str, str, tuple]] = [("🗂卡池列表", head_body, ())]
+        for pool in pools:
+            state = "开放" if pool["status"] == POOL_OPEN else "关闭"
+            body = (
+                f"标识 {pool['key']} · ID {pool['id']}\n"
+                f"单抽 {pool['single_cost']} 积分\n"
+                f"排序 {pool['sort_order']}"
+            )
+            nodes.append((f"{pool['name']} [{state}]", body, ()))
+        return nodes
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("卡池开")
@@ -759,6 +1002,27 @@ class CollectionGachaPlugin(Star):
             page = max(1, int(parts[1]))
         detail = await self._store.user_detail(target)
         data = await self._store.inventory(target, page=page, page_size=10)
+        if data["total"]:
+            qq_display = target.split(":", 1)[-1] or target
+            head = [f"共 {detail['cards']} 件藏品，抽卡 {detail['draws']} 次"]
+            if detail["block"] is not None:
+                reason = (
+                    f"（{detail['block']['reason']}）"
+                    if detail["block"]["reason"]
+                    else ""
+                )
+                head.append(f"🚫 已被禁抽{reason}")
+            if data["total_pages"] > data["page"]:
+                head.append(
+                    f"发送「背包查看 {qq_display} {data['page'] + 1}」查看下一页"
+                )
+            nodes = self._bag_nodes(
+                data,
+                f"🎒{qq_display} 的背包 第 {data['page']}/{data['total_pages']} 页",
+                head,
+            )
+            if await self._send_record(event, nodes):
+                return
         header = (
             f"🎒 {target} 的背包：共 {detail['cards']} 件藏品，"
             f"抽卡 {detail['draws']} 次"
@@ -766,6 +1030,23 @@ class CollectionGachaPlugin(Star):
         if detail["block"] is not None:
             header += "，🚫 已被禁抽"
         yield event.plain_result(self._render_bag(data, header))
+
+    def _bag_nodes(
+        self, data: dict[str, Any], title: str, head_lines: list[str]
+    ) -> list[tuple[str, str, tuple]]:
+        """背包的聊天记录节点：首节点汇总，之后每件藏品一个节点。"""
+        nodes: list[tuple[str, str, tuple]] = [(title, "\n".join(head_lines), ())]
+        for item in data["items"]:
+            source = "抽卡获得" if item["source"] == "draw" else "发放"
+            rarity = item["rarity_name"] or item["rarity_key"]
+            nodes.append(
+                (
+                    f"#{item['id']} [{rarity}] {item['name']}",
+                    f"{source} {item['obtained_at'][:10]}",
+                    (),
+                )
+            )
+        return nodes
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("抽卡禁用")

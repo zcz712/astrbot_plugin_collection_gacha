@@ -21,9 +21,10 @@ import stub_astrbot  # noqa: E402
 stub_astrbot.install()
 
 from pools import (  # noqa: E402
+    MAX_DRAW_TIMES,
     GachaValidationError,
     draw_cost,
-    multi_price,
+    parse_draw_args,
     probability_table,
     roll,
     validate_item_payload,
@@ -99,16 +100,12 @@ class ValidatePoolTests(unittest.TestCase):
             validate_pool_payload({"key": "ok", "name": "x", "status": "hidden"})
         with self.assertRaises(GachaValidationError):
             validate_pool_payload({"key": "ok", "name": "x", "single_cost": -1})
-        with self.assertRaises(GachaValidationError):
-            validate_pool_payload({"key": "ok", "name": "x", "multi_size": 0})
-        with self.assertRaises(GachaValidationError):
-            validate_pool_payload({"key": "ok", "name": "x", "multi_cost": "免费"})
-
-    def test_multi_cost_can_be_cleared(self):
-        fields = validate_pool_payload({"multi_cost": None}, partial=True)
-        self.assertIsNone(fields["multi_cost"])
-        fields = validate_pool_payload({"multi_cost": ""}, partial=True)
-        self.assertIsNone(fields["multi_cost"])
+        # 套餐价 / 套餐抽数已删除：字段被忽略而不是报错
+        fields = validate_pool_payload(
+            {"key": "ok", "name": "x", "multi_cost": 90, "multi_size": 10}
+        )
+        self.assertNotIn("multi_cost", fields)
+        self.assertNotIn("multi_size", fields)
 
 
 class ValidateRarityTests(unittest.TestCase):
@@ -171,17 +168,56 @@ class ValidateItemTests(unittest.TestCase):
 
 
 class PriceTests(unittest.TestCase):
-    def test_multi_price_defaults_to_single_times_size(self):
-        pool = {"single_cost": 10, "multi_cost": None, "multi_size": 10}
-        self.assertEqual(multi_price(pool), 100)
+    def test_draw_cost_is_single_times_count(self):
+        pool = {"single_cost": 10}
         self.assertEqual(draw_cost(pool, 1), 10)
+        self.assertEqual(draw_cost(pool, 5), 50)
         self.assertEqual(draw_cost(pool, 10), 100)
+        # 0 等价于 1 次
+        self.assertEqual(draw_cost(pool, 0), 10)
 
-    def test_explicit_multi_cost_wins(self):
-        pool = {"single_cost": 10, "multi_cost": 90, "multi_size": 10}
-        self.assertEqual(multi_price(pool), 90)
-        # 自定义抽数按比例
-        self.assertEqual(multi_price(pool, 5), 90)
+
+class ParseDrawArgsTests(unittest.TestCase):
+    POOLS = {"洛天依收藏集", "luotianyi", "测试池", "12306"}
+
+    def test_empty_words_defaults_to_once(self):
+        token, times, error = parse_draw_args([], self.POOLS)
+        self.assertEqual((token, times, error), ("", 0, ""))
+
+    def test_pool_and_times_in_any_order(self):
+        token, times, error = parse_draw_args(["洛天依收藏集", "5"], self.POOLS)
+        self.assertEqual((token, times, error), ("洛天依收藏集", 5, ""))
+        token, times, error = parse_draw_args(["5", "洛天依收藏集"], self.POOLS)
+        self.assertEqual((token, times, error), ("洛天依收藏集", 5, ""))
+
+    def test_times_only(self):
+        token, times, error = parse_draw_args(["10"], self.POOLS)
+        self.assertEqual((token, times, error), ("", 10, ""))
+
+    def test_digit_pool_key_is_pool(self):
+        token, times, error = parse_draw_args(["12306"], self.POOLS)
+        self.assertEqual((token, times, error), ("12306", 0, ""))
+        token, times, error = parse_draw_args(["12306", "3"], self.POOLS)
+        self.assertEqual((token, times, error), ("12306", 3, ""))
+
+    def test_out_of_range_times_rejected(self):
+        token, times, error = parse_draw_args(["11"], self.POOLS)
+        self.assertEqual((token, times, error), ("", 0, "抽卡次数需为 1-10 的整数。"))
+        token, times, error = parse_draw_args(["0"], self.POOLS)
+        self.assertEqual(error, "抽卡次数需为 1-10 的整数。")
+
+    def test_second_times_rejected(self):
+        token, times, error = parse_draw_args(["3", "5"], self.POOLS)
+        self.assertEqual(
+            (token, times, error), ("", 0, "抽卡次数只能指定一次（1-10）。")
+        )
+
+    def test_multiword_pool_name_joined(self):
+        token, times, error = parse_draw_args(["星", "空", "2"], set())
+        self.assertEqual((token, times, error), ("星 空", 2, ""))
+
+    def test_max_draw_times_constant(self):
+        self.assertEqual(MAX_DRAW_TIMES, 10)
 
 
 class ProbabilityTests(unittest.TestCase):

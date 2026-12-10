@@ -12,6 +12,9 @@ from typing import Any
 
 KEY_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff]{1,64}$")
 
+MAX_DRAW_TIMES = 10
+"""「抽卡」指令单次最多可连抽的次数。"""
+
 
 class GachaValidationError(ValueError):
     """管理输入校验失败；``status_code`` 供面板映射 HTTP 状态。"""
@@ -54,16 +57,6 @@ def validate_pool_payload(payload: dict[str, Any], *, partial: bool = False) -> 
         fields["single_cost"] = _non_negative_int(
             payload.get("single_cost"), "单抽价格"
         )
-    if "multi_cost" in payload:
-        value = payload.get("multi_cost")
-        fields["multi_cost"] = (
-            None if value in (None, "") else _non_negative_int(value, "十连价格")
-        )
-    if "multi_size" in payload:
-        size = _non_negative_int(payload.get("multi_size"), "多抽次数")
-        if size < 1:
-            raise GachaValidationError("多抽次数必须不小于 1")
-        fields["multi_size"] = min(size, 100)
     if "sort_order" in payload:
         try:
             fields["sort_order"] = int(payload.get("sort_order") or 0)
@@ -120,20 +113,38 @@ def validate_item_payload(payload: dict[str, Any], *, partial: bool = False) -> 
     return fields
 
 
-def multi_price(pool: dict[str, Any], count: int | None = None) -> int:
-    """多抽价格：未单独设置时按「单抽价 × 抽数」计算。"""
-    size = count or int(pool.get("multi_size") or 10)
-    multi = pool.get("multi_cost")
-    if multi is None:
-        return int(pool.get("single_cost") or 0) * size
-    return int(multi)
-
-
 def draw_cost(pool: dict[str, Any], times: int) -> int:
-    """单抽（``times == 1``）按单抽价，多抽按 ``multi_price``。"""
-    if times <= 1:
-        return int(pool.get("single_cost") or 0)
-    return multi_price(pool, times)
+    """抽卡价格：单抽价 × 次数。"""
+    return int(pool.get("single_cost") or 0) * max(1, int(times))
+
+
+def parse_draw_args(
+    words: list[str], pool_tokens: set[str] | None = None
+) -> tuple[str, int, str]:
+    """解析「抽卡 [卡池] [次数]」的参数词。
+
+    1-10 的整数视为次数（只能出现一次）；其余纯数字词若不是已知卡池标识，
+    视为非法次数；非数字词拼成卡池名（空格分隔，交由卡池解析器做前缀匹配）。
+
+    返回 ``(卡池token, 次数, 错误信息)``；次数为 0 表示未指定（默认抽 1 次）。
+    """
+    tokens = {token for token in (pool_tokens or ()) if token}
+    pool_words: list[str] = []
+    times = 0
+    for word in words:
+        if word.isdigit():
+            number = int(word)
+            if 1 <= number <= MAX_DRAW_TIMES:
+                if times:
+                    return "", 0, f"抽卡次数只能指定一次（1-{MAX_DRAW_TIMES}）。"
+                times = number
+                continue
+            if word in tokens:
+                pool_words.append(word)
+                continue
+            return "", 0, f"抽卡次数需为 1-{MAX_DRAW_TIMES} 的整数。"
+        pool_words.append(word)
+    return " ".join(pool_words), times, ""
 
 
 def probability_table(grouped: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:

@@ -68,14 +68,15 @@ class PoolCrudTests(StoreTestCase):
         pool = await self.make_pool()
         self.assertEqual(pool["status"], "closed")
         self.assertEqual(pool["single_cost"], 10)
-        self.assertIsNone(pool["multi_cost"])
-        self.assertEqual(pool["multi_size"], 10)
         rarities = await self.store.list_rarities(pool["id"])
         self.assertEqual(
             [rarity["key"] for rarity in rarities],
             [spec["key"] for spec in DEFAULT_RARITY_PRESETS],
         )
         self.assertEqual(rarities[0]["weight"], 60)
+        self.assertEqual(
+            [spec["weight"] for spec in DEFAULT_RARITY_PRESETS], [60, 30, 9, 1]
+        )
 
     async def test_duplicate_key_rejected(self):
         await self.make_pool("demo")
@@ -97,27 +98,24 @@ class PoolCrudTests(StoreTestCase):
             name="新名字",
             status="open",
             single_cost=20,
-            multi_cost=180,
-            multi_size=10,
             sort_order=5,
         )
         self.assertEqual(updated["name"], "新名字")
         self.assertEqual(updated["status"], "open")
         self.assertEqual(updated["single_cost"], 20)
-        self.assertEqual(updated["multi_cost"], 180)
         self.assertEqual(updated["sort_order"], 5)
         listed = await self.store.list_pools(only_open=True)
         self.assertEqual([item["id"] for item in listed], [pool["id"]])
 
     async def test_delete_pool_blocked_after_issuance(self):
         pool = await self.make_pool("demo")
-        item = await self.add_item(pool["id"], "R", "card1")
+        item = await self.add_item(pool["id"], "普卡", "card1")
         # 未发出前可删
         self.assertTrue(await self.store.delete_item(item["id"]))
         self.assertTrue(await self.store.delete_pool(pool["id"]))
         # 发出过之后不可删
         pool = await self.make_pool("demo2")
-        item = await self.add_item(pool["id"], "R", "card1")
+        item = await self.add_item(pool["id"], "普卡", "card1")
         await self.store.apply_draw(
             "default:10001",
             pool["id"],
@@ -126,8 +124,8 @@ class PoolCrudTests(StoreTestCase):
                     "id": item["id"],
                     "key": item["key"],
                     "name": item["name"],
-                    "rarity_key": "R",
-                    "rarity_name": "R",
+                    "rarity_key": "普卡",
+                    "rarity_name": "普卡",
                     "level": 1,
                 }
             ],
@@ -141,23 +139,23 @@ class PoolCrudTests(StoreTestCase):
 class RarityTests(StoreTestCase):
     async def test_replace_rarities_upsert_and_delete(self):
         pool = await self.make_pool("demo")
-        # R 挂上藏品
+        # 普卡挂上藏品
         rarities = {
             r["key"]: r["id"] for r in await self.store.list_rarities(pool["id"])
         }
-        await self.store.create_item(pool["id"], "c1", "C1", rarities["R"])
-        # 整体替换：R 更新、SR 更新、SSR/UR 因无藏品被删、新增 SP
+        await self.store.create_item(pool["id"], "c1", "C1", rarities["普卡"])
+        # 整体替换：普卡更新、特普更新、小隐藏/大隐藏因无藏品被删、新增 SP
         result = await self.store.replace_rarities(
             pool["id"],
             [
-                {"key": "R", "name": "普通", "level": 1, "weight": 70},
-                {"key": "SR", "name": "稀有", "level": 2, "weight": 30},
+                {"key": "普卡", "name": "普通", "level": 1, "weight": 70},
+                {"key": "特普", "name": "稀有", "level": 2, "weight": 30},
                 {"key": "SP", "name": "特别", "level": 5, "weight": 1},
             ],
         )
         self.assertEqual(
             [(r["key"], r["weight"]) for r in result],
-            [("R", 70), ("SR", 30), ("SP", 1)],
+            [("普卡", 70), ("特普", 30), ("SP", 1)],
         )
 
     async def test_replace_keeps_rarity_with_items(self):
@@ -165,7 +163,7 @@ class RarityTests(StoreTestCase):
         rarities = {
             r["key"]: r["id"] for r in await self.store.list_rarities(pool["id"])
         }
-        await self.store.create_item(pool["id"], "c1", "C1", rarities["UR"])
+        await self.store.create_item(pool["id"], "c1", "C1", rarities["大隐藏"])
         with self.assertRaises(GachaStoreError) as ctx:
             await self.store.replace_rarities(
                 pool["id"],
@@ -190,28 +188,28 @@ class RarityTests(StoreTestCase):
 class ItemCrudTests(StoreTestCase):
     async def test_create_and_list_items(self):
         pool = await self.make_pool("demo")
-        await self.add_item(pool["id"], "R", "card1")
-        await self.add_item(pool["id"], "R", "card2", weight=5, enabled=False)
+        await self.add_item(pool["id"], "普卡", "card1")
+        await self.add_item(pool["id"], "普卡", "card2", weight=5, enabled=False)
         listed = await self.store.list_items(pool["id"])
         self.assertEqual(listed["total"], 2)
         enabled = await self.store.list_items(pool["id"], enabled_only=True)
         self.assertEqual(enabled["total"], 1)
         first = enabled["items"][0]
-        self.assertEqual(first["rarity_key"], "R")
+        self.assertEqual(first["rarity_key"], "普卡")
         self.assertEqual(first["issued"], 0)
 
     async def test_duplicate_item_key_in_pool_rejected(self):
         pool = await self.make_pool("demo")
-        await self.add_item(pool["id"], "R", "card1")
+        await self.add_item(pool["id"], "普卡", "card1")
         with self.assertRaises(GachaStoreError) as ctx:
-            await self.add_item(pool["id"], "R", "card1")
+            await self.add_item(pool["id"], "普卡", "card1")
         self.assertIn("已存在", str(ctx.exception))
 
     async def test_same_key_allowed_in_other_pool(self):
         pool_a = await self.make_pool("a")
         pool_b = await self.make_pool("b")
-        await self.add_item(pool_a["id"], "R", "card1")
-        item = await self.add_item(pool_b["id"], "R", "card1")
+        await self.add_item(pool_a["id"], "普卡", "card1")
+        item = await self.add_item(pool_b["id"], "普卡", "card1")
         self.assertIsNotNone(item)
 
     async def test_rarity_must_belong_to_pool(self):
@@ -222,12 +220,12 @@ class ItemCrudTests(StoreTestCase):
         }
         with self.assertRaises(GachaStoreError):
             await self.store.create_item(
-                pool_a["id"], "card1", "C1", rarities_b["R"]
+                pool_a["id"], "card1", "C1", rarities_b["普卡"]
             )
 
     async def test_update_and_delete_item(self):
         pool = await self.make_pool("demo")
-        item = await self.add_item(pool["id"], "R", "card1")
+        item = await self.add_item(pool["id"], "普卡", "card1")
         updated = await self.store.update_item(
             item["id"], name="改名", weight=7, enabled=False
         )
@@ -239,7 +237,7 @@ class ItemCrudTests(StoreTestCase):
 
     async def test_delete_issued_item_blocked(self):
         pool = await self.make_pool("demo")
-        item = await self.add_item(pool["id"], "R", "card1")
+        item = await self.add_item(pool["id"], "普卡", "card1")
         await self.store.apply_draw(
             "default:10001",
             pool["id"],
@@ -248,8 +246,8 @@ class ItemCrudTests(StoreTestCase):
                     "id": item["id"],
                     "key": item["key"],
                     "name": item["name"],
-                    "rarity_key": "R",
-                    "rarity_name": "R",
+                    "rarity_key": "普卡",
+                    "rarity_name": "普卡",
                     "level": 1,
                 }
             ],
@@ -265,14 +263,14 @@ class ItemCrudTests(StoreTestCase):
 
 class DrawTests(StoreTestCase):
     async def make_pick(self, pool_id: int, key: str = "card1"):
-        item = await self.add_item(pool_id, "R", key)
+        item = await self.add_item(pool_id, "普卡", key)
         return {
             "id": item["id"],
             "key": item["key"],
             "name": item["name"],
             "image": item["image"],
-            "rarity_key": "R",
-            "rarity_name": "R",
+            "rarity_key": "普卡",
+            "rarity_name": "普卡",
             "level": 1,
         }
 
@@ -341,15 +339,15 @@ class InventoryTests(StoreTestCase):
         pool = await self.make_pool("demo")
         picks = []
         for index in range(n):
-            item = await self.add_item(pool["id"], "R", f"card{index}")
+            item = await self.add_item(pool["id"], "普卡", f"card{index}")
             picks.append(
                 {
                     "id": item["id"],
                     "key": item["key"],
                     "name": item["name"],
                     "image": "",
-                    "rarity_key": "R",
-                    "rarity_name": "R",
+                    "rarity_key": "普卡",
+                    "rarity_name": "普卡",
                     "level": 1,
                 }
             )
@@ -434,14 +432,14 @@ class InventoryTests(StoreTestCase):
 class StatsAndBlocksTests(StoreTestCase):
     async def test_draw_stats_and_recent(self):
         pool = await self.make_pool("demo")
-        item = await self.add_item(pool["id"], "R", "card1")
+        item = await self.add_item(pool["id"], "普卡", "card1")
         pick = {
             "id": item["id"],
             "key": item["key"],
             "name": item["name"],
             "image": "",
-            "rarity_key": "R",
-            "rarity_name": "R",
+            "rarity_key": "普卡",
+            "rarity_name": "普卡",
             "level": 1,
         }
         await self.store.apply_draw(
@@ -487,7 +485,7 @@ class StatsAndBlocksTests(StoreTestCase):
 class MiscTests(StoreTestCase):
     async def test_counts_and_healthcheck(self):
         pool = await self.make_pool("demo")
-        await self.add_item(pool["id"], "R", "card1")
+        await self.add_item(pool["id"], "普卡", "card1")
         counts = await self.store.counts()
         self.assertEqual(counts["pools"], 1)
         self.assertEqual(counts["items"], 1)
