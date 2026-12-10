@@ -413,13 +413,21 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "")
         self.assertEqual(images, [])
         nodes = record_nodes(event)
-        self.assertEqual(len(nodes), 1)  # 发图模式 none：只有清单节点
-        self.assertEqual(nodes[0].name, "🎴「测试池」10 连抽")
-        body = "\n".join(
-            getattr(component, "text", "") for component in nodes[0].content
-        )
-        self.assertIn("10. ", body)
-        self.assertIn("本次消耗 100 积分", body)
+        # 发图模式 none：每张卡一个纯文字节点
+        self.assertEqual(len(nodes), 10)
+        for node in nodes:
+            self.assertEqual(node.name, "🎴「测试池」10 连抽")
+        bodies = [
+            "\n".join(
+                getattr(component, "text", "") for component in node.content
+            )
+            for node in nodes
+        ]
+        self.assertTrue(bodies[0].startswith("1. "), bodies[0])
+        self.assertIn("10. ", bodies[-1])
+        # 消耗与提示附在最后一个节点
+        self.assertIn("本次消耗 100 积分", bodies[-1])
+        self.assertIn("发送「背包」查看藏品", bodies[-1])
         bag = await self.plugin.store.inventory("aiocqhttp:10001")
         self.assertEqual(bag["total"], 10)
         self.assertEqual(fake.users["aiocqhttp:10001"]["points"], 900)
@@ -432,11 +440,13 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         text, _ = await self.run_cmd(self.plugin.cmd_draw, event)
         self.assertEqual(text, "")
         nodes = record_nodes(event)
+        self.assertEqual(len(nodes), 5)
         self.assertEqual(nodes[0].name, "🎴「测试池」5 连抽")
-        body = "\n".join(
-            getattr(component, "text", "") for component in nodes[0].content
+        last_body = "\n".join(
+            getattr(component, "text", "") for component in nodes[-1].content
         )
-        self.assertIn("本次消耗 50 积分", body)
+        self.assertIn("5. ", last_body)
+        self.assertIn("本次消耗 50 积分", last_body)
         bag = await self.plugin.store.inventory("aiocqhttp:10001")
         self.assertEqual(bag["total"], 5)
         self.assertEqual(fake.users["aiocqhttp:10001"]["points"], 950)
@@ -878,13 +888,20 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         event = FakeEvent("抽卡 10")
         await self.run_cmd(plugin.cmd_draw, event)
         nodes = record_nodes(event)
-        self.assertEqual(len(nodes), 2)  # 清单 + 最高稀有度一张
+        self.assertEqual(len(nodes), 10)  # 每张卡一个节点
         images = record_images(event)
         self.assertEqual(len(images), 1)
         expected = str((self._data_dir / "images/demo/card.png").resolve())
         self.assertEqual(images[0].path, expected)
-        # best 取第一个最高稀有度结果；单藏品卡池即第 1 抽
-        self.assertTrue(nodes[1].name.startswith("1. "), nodes[1].name)
+        # best：只有最高稀有度（第一个结果）的节点配图，其余节点纯文字
+        first_images = [
+            c for c in nodes[0].content if getattr(c, "type", "") == "image"
+        ]
+        self.assertEqual(len(first_images), 1)
+        for node in nodes[1:]:
+            self.assertEqual(
+                [c for c in node.content if getattr(c, "type", "") == "image"], []
+            )
 
     async def test_image_mode_all_adds_every_image_node(self):
         plugin = self.new_plugin(image_send_mode="all")
@@ -893,8 +910,13 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         self._touch_image("images/demo/card.png")
         event = FakeEvent("抽卡 10")
         await self.run_cmd(plugin.cmd_draw, event)
+        # 每个节点：文字 + 图片交替
+        self.assertEqual(len(record_nodes(event)), 10)
         self.assertEqual(len(record_images(event)), 10)
-        self.assertEqual(len(record_nodes(event)), 11)
+        first = record_nodes(event)[0].content
+        self.assertEqual(
+            [getattr(c, "type", "") for c in first], ["plain", "image"]
+        )
 
     async def test_image_mode_none_sends_no_image(self):
         plugin = self.new_plugin(image_send_mode="none")
@@ -902,8 +924,20 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         await self.setup_pool(image="images/demo/card.png")
         event = FakeEvent("抽卡 10")
         await self.run_cmd(plugin.cmd_draw, event)
-        self.assertEqual(len(record_nodes(event)), 1)
+        self.assertEqual(len(record_nodes(event)), 10)
         self.assertEqual(record_images(event), [])
+
+    async def test_config_schema_defaults_to_all_images(self):
+        """配置页默认「全部发图」，下拉为 options + labels 的正确格式。"""
+        import json
+
+        schema = json.loads(
+            (PLUGIN_DIR / "_conf_schema.json").read_text(encoding="utf-8")
+        )
+        mode = schema["image_send_mode"]
+        self.assertEqual(mode["default"], "all")
+        self.assertEqual(mode["options"], ["all", "best", "none"])
+        self.assertEqual(mode["labels"], ["全部发图", "发图", "不发图"])
 
     async def test_resolve_image_supports_url_and_missing(self):
         plugin = self.new_plugin()

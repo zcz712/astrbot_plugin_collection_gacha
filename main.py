@@ -191,8 +191,8 @@ class CollectionGachaPlugin(Star):
     # 基础工具
     # ------------------------------------------------------------------
     def _image_send_mode(self) -> str:
-        mode = str(self.config.get("image_send_mode") or "best").strip().lower()
-        return mode if mode in ("best", "all", "none") else "best"
+        mode = str(self.config.get("image_send_mode") or "all").strip().lower()
+        return mode if mode in ("best", "all", "none") else "all"
 
     def _cooldown_seconds(self) -> int:
         try:
@@ -764,19 +764,31 @@ class CollectionGachaPlugin(Star):
         )
 
     def _draw_nodes(self, outcome: DrawOutcome) -> list[tuple[str, str, tuple]]:
-        """多次抽卡的聊天记录节点：首节点完整清单，之后带图的卡各一个节点。"""
+        """多次抽卡的聊天记录节点：每张卡一个节点，文字与图片交替。
+
+        节点外显名统一用「卡池 N 连抽」标题；哪些卡带图由「抽卡发图方式」
+        决定（全部发图=每张卡配图，发图=只配最高稀有度一张，不发图=纯文字）。
+        消耗、警告与提示行附在最后一个节点的文字末尾。
+        """
         results = outcome.results
-        title = f"🎴「{outcome.pool['name']}」{len(results)} 连抽"
-        lines = [self._draw_line(item, index) for index, item in enumerate(results, 1)]
+        count = len(results)
+        title = f"🎴「{outcome.pool['name']}」{count} 连抽"
+        tail_lines = []
         if outcome.cost > 0:
-            lines.append(f"本次消耗 {outcome.cost} 积分")
+            tail_lines.append(f"本次消耗 {outcome.cost} 积分")
         if outcome.warning:
-            lines.append(outcome.warning)
-        lines.append("发送「背包」查看藏品，「转赠 编号 @好友」可以送人。")
-        nodes: list[tuple[str, str, tuple]] = [(title, "\n".join(lines), ())]
-        for item in self._select_draw_items(outcome.draw):
-            index = results.index(item) + 1
-            nodes.append((self._draw_line(item, index), "", (str(item["image"]),)))
+            tail_lines.append(outcome.warning)
+        tail_lines.append("发送「背包」查看藏品，「转赠 编号 @好友」可以送人。")
+        with_image = {id(item) for item in self._select_draw_items(outcome.draw)}
+        nodes: list[tuple[str, str, tuple]] = []
+        for index, item in enumerate(results, 1):
+            body = self._draw_line(item, index)
+            images: tuple[str, ...] = ()
+            if id(item) in with_image:
+                images = (str(item["image"]),)
+            if index == count:
+                body = "\n".join([body, *tail_lines])
+            nodes.append((title, body, images))
         return nodes
 
     def _render_draw_text(self, outcome: DrawOutcome) -> str:
