@@ -412,5 +412,105 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.status_code, 400)
 
 
+    # ------------------------------------------------------------------
+    # zip 导入
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _build_zip(entries: dict[str, bytes]) -> bytes:
+        import io
+        import zipfile
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        return buffer.getvalue()
+
+    async def test_import_zip_multi_pack_skips_videos(self):
+        data = self._build_zip(
+            {
+                "今天穿什么/今天穿什么_image.png": b"png-1",
+                "织梦/织梦_image.jpg": b"jpg-1",
+                "织梦/织梦_video.mp4": b"video",
+                "织梦/pack.json": '{"name": "织梦"}'.encode(),
+                "说明.txt": b"readme",
+            }
+        )
+        result = await self.admin.import_zip("闪耀.zip", data)
+        added = {item["name"]: item["images"] for item in result["added"]}
+        self.assertEqual(added, {"今天穿什么": 1, "织梦": 1})
+        self.assertIn("织梦/织梦_video.mp4", result["skipped"])
+        self.assertIn("说明.txt", result["skipped"])
+        pack_names = {pack["name"] for pack in result["packs"]}
+        self.assertIn("今天穿什么", pack_names)
+        # 视频与 txt 不落盘，图片和 pack.json 落盘
+        dream = self._tmpdir / "packs" / "织梦"
+        self.assertTrue((dream / "织梦_image.jpg").is_file())
+        self.assertTrue((dream / "pack.json").is_file())
+        self.assertFalse((dream / "织梦_video.mp4").exists())
+        self.assertFalse((self._tmpdir / "packs" / "说明.txt").exists())
+
+    async def test_import_zip_root_images_use_zip_name(self):
+        data = self._build_zip(
+            {
+                "solo_image.png": b"png",
+                "nested/deep.png": b"deep",
+            }
+        )
+        result = await self.admin.import_zip("stage.zip", data)
+        added = {item["name"]: item["images"] for item in result["added"]}
+        self.assertEqual(added, {"stage": 1, "nested": 1})
+        self.assertTrue(
+            (self._tmpdir / "packs" / "stage" / "solo_image.png").is_file()
+        )
+        self.assertTrue(
+            (self._tmpdir / "packs" / "nested" / "deep.png").is_file()
+        )
+
+    async def test_import_zip_rejects_traversal_and_bad_archive(self):
+        data = self._build_zip({"../evil.png": b"evil"})
+        result = await self.admin.import_zip("bad.zip", data)
+        self.assertEqual(result["added"], [])
+        self.assertIn("../evil.png", result["skipped"])
+        self.assertFalse((self._tmpdir / "evil.png").exists())
+        self.assertFalse((self._tmpdir / "packs" / "evil.png").exists())
+
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.import_zip("x.zip", b"not-a-zip")
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    async def test_import_zip_size_limits(self):
+        import admin_api as admin_api_module
+
+        original = admin_api_module.MAX_ZIP_BYTES
+        admin_api_module.MAX_ZIP_BYTES = 10
+        try:
+            with self.assertRaises(GachaAdminError) as ctx:
+                await self.admin.import_zip("big.zip", b"x" * 11)
+            self.assertEqual(ctx.exception.status_code, 413)
+        finally:
+            admin_api_module.MAX_ZIP_BYTES = original
+
+        original_uncompressed = admin_api_module.MAX_ZIP_UNCOMPRESSED_BYTES
+        admin_api_module.MAX_ZIP_UNCOMPRESSED_BYTES = 4
+        try:
+            with self.assertRaises(GachaAdminError) as ctx:
+                await self.admin.import_zip(
+                    "bomb.zip", self._build_zip({"a.png": b"12345"})
+                )
+            self.assertEqual(ctx.exception.status_code, 413)
+        finally:
+            admin_api_module.MAX_ZIP_UNCOMPRESSED_BYTES = original_uncompressed
+
+    async def test_import_pack_strips_image_suffix_in_names(self):
+        self._make_pack("shine", None, files=0)
+        pack_dir = self._tmpdir / "packs" / "shine"
+        (pack_dir / "幽蓝_image.png").write_bytes(b"png")
+        result = await self.admin.import_pack("shine")
+        items = result["pool_items"]
+        self.assertEqual(items[0]["key"], "幽蓝")
+        self.assertEqual(items[0]["name"], "幽蓝")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

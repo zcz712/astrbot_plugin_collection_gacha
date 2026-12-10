@@ -15,9 +15,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import io
 import json
+import re
 import shutil
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from astrbot.api import logger
@@ -50,6 +54,28 @@ IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 PACKS_DIR_NAME = "packs"
 IMAGES_DIR_NAME = "images"
 PACK_MANIFEST = "pack.json"
+
+MAX_ZIP_BYTES = 512 * 1024 * 1024
+"""zip 上传的大小上限（压缩后）。"""
+MAX_ZIP_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+"""zip 解压后的总大小上限（防压缩炸弹）。"""
+MAX_ZIP_DEPTH = 8
+"""zip 内条目允许的最大目录深度。"""
+
+# 素材包常见的「套装名_image.png」命名：导入时去掉尾部 _image 后缀
+ITEM_STEM_SUFFIX_RE = re.compile(r"_image$", re.IGNORECASE)
+
+
+def _clean_stem(stem: str) -> str:
+    """文件名主干去掉尾部 ``_image`` 后缀，作为藏品标识与名称。"""
+    cleaned = ITEM_STEM_SUFFIX_RE.sub("", stem).strip()
+    return cleaned or stem.strip()
+
+
+def _safe_pack_name(name: str) -> str:
+    """把 zip 文件名 / 顶层目录名整理成安全的待导入包目录名。"""
+    text = str(name or "").strip().replace("\\", "/").split("/")[-1].strip(". ")
+    return text[:64]
 
 
 class GachaAdminError(ValueError):
@@ -282,7 +308,7 @@ class GachaAdminAPI:
             raise GachaAdminError(
                 "只支持 " + "、".join(IMAGE_EXTENSIONS) + " 格式的图片"
             )
-        stem = Path(filename or "").stem.strip()
+        stem = _clean_stem(Path(filename or "").stem.strip())
         try:
             key = validate_key(stem, "藏品标识")
         except GachaValidationError as exc:
@@ -449,20 +475,20 @@ class GachaAdminAPI:
             for path in sorted(pack_dir.iterdir()):
                 if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
                     continue
-                key = path.stem.strip()
-                if not key:
+                stem = _clean_stem(path.stem)
+                if not stem:
                     skipped.append(path.name)
                     continue
-                unique_key = key
+                unique_key = stem
                 serial = 2
                 while any(item["key"] == unique_key for item in created):
-                    unique_key = f"{key}-{serial}"
+                    unique_key = f"{stem}-{serial}"
                     serial += 1
                 image_field = self._copy_pack_image(path, pool["key"], unique_key)
                 item = await self.store.create_item(
                     pool["id"],
                     unique_key,
-                    path.stem,
+                    stem,
                     default_rarity_id,
                     image=image_field,
                 )
@@ -483,6 +509,95 @@ class GachaAdminAPI:
         target = target_dir / f"{item_key}{source.suffix.lower()}"
         shutil.copyfile(source, target)
         return f"{IMAGES_DIR_NAME}/{pool_key}/{target.name}"
+
+    # ------------------------------------------------------------------
+    # zip 导入（面板上传压缩包 → 解压到 packs/ → 再走「待导入」）
+    # ------------------------------------------------------------------
+    async def import_zip(self, filename: str, data: bytes) -> dict[str, Any]:
+        """把上传的 zip 解压到 ``packs/``，忽略视频等非图片文件。
+
+        - zip 顶层每个目录对应一个待导入包（如「闪耀.zip」里的一堆套装目录）；
+        - 图片直接放在 zip 根部时，归入以 zip 文件名命名的一个包；
+        - 保留 ``pack.json`` 清单，其余非图片文件跳过；
+        - 拒绝路径穿越（``..`` / 绝对路径）与超大压缩包。
+        """
+        if len(data) > MAX_ZIP_BYTES:
+            raise GachaAdminError(
+                f"压缩包超过 {MAX_ZIP_BYTES // (1024 * 1024)}MB 上传限制",
+                status_code=413,
+            )
+        stem = _safe_pack_name(Path(filename or "").stem) or "pack"
+        try:
+            return await asyncio.to_thread(self._import_zip_sync, stem, data)
+        except zipfile.BadZipFile as exc:
+            raise GachaAdminError("不是有效的 zip 压缩包", status_code=400) from exc
+
+    def _import_zip_sync(self, stem: str, data: bytes) -> dict[str, Any]:
+        packs_root = self._packs_root()
+        images_by_pack: dict[str, int] = {}
+        manifests: set[str] = set()
+        skipped: list[str] = []
+        total_uncompressed = 0
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                for info in archive.infolist():
+                    if info.is_dir():
+                        continue
+                    total_uncompressed += int(info.file_size)
+                    if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+                        raise GachaAdminError(
+                            "压缩包解压后超过 "
+                            f"{MAX_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)}MB 限制",
+                            status_code=413,
+                        )
+                    name = info.filename.replace("\\", "/")
+                    parts = PurePosixPath(name).parts
+                    if (
+                        not parts
+                        or PurePosixPath(name).is_absolute()
+                        or any(part in ("..", "") for part in parts)
+                        or len(parts) > MAX_ZIP_DEPTH
+                    ):
+                        skipped.append(name)
+                        continue
+                    if len(parts) > 1:
+                        pack_name = _safe_pack_name(parts[0])
+                        rel_parts = parts[1:]
+                    else:
+                        pack_name = stem
+                        rel_parts = parts
+                    if not pack_name or not rel_parts:
+                        skipped.append(name)
+                        continue
+                    leaf = rel_parts[-1]
+                    suffix = Path(leaf).suffix.lower()
+                    if suffix not in IMAGE_EXTENSIONS and leaf != PACK_MANIFEST:
+                        # 忽略视频等非图片文件
+                        skipped.append(name)
+                        continue
+                    target = packs_root.joinpath(pack_name, *rel_parts)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(archive.read(info))
+                    if suffix in IMAGE_EXTENSIONS:
+                        images_by_pack[pack_name] = (
+                            images_by_pack.get(pack_name, 0) + 1
+                        )
+                    else:
+                        manifests.add(pack_name)
+        except zipfile.BadZipFile:
+            raise
+        for pack_name in manifests:
+            images_by_pack.setdefault(pack_name, 0)
+        added = [
+            {"name": pack_name, "images": images_by_pack[pack_name]}
+            for pack_name in sorted(images_by_pack)
+        ]
+        return {
+            "added": added,
+            "skipped": skipped[:20],
+            "skipped_total": len(skipped),
+            "packs": self._discover_packs(),
+        }
 
     # ------------------------------------------------------------------
     # 按 QQ 管理
