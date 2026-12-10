@@ -28,6 +28,7 @@ from typing import Any
 from astrbot.api import logger
 
 try:  # 正常安装时，AstrBot 以 data.plugins.<插件名>.admin_api 的方式导入
+    from .imaging import PillowUnavailable, compress_bytes
     from .pools import (
         GachaValidationError,
         validate_item_payload,
@@ -37,6 +38,10 @@ try:  # 正常安装时，AstrBot 以 data.plugins.<插件名>.admin_api 的方�
     )
     from .store import POOL_CLOSED
 except ImportError:  # pragma: no cover - 以顶层模块加载时（单元测试）
+    from imaging import (  # type: ignore[no-redef]
+        PillowUnavailable,
+        compress_bytes,
+    )
     from pools import (  # type: ignore[no-redef]
         GachaValidationError,
         validate_item_payload,
@@ -283,7 +288,10 @@ class GachaAdminAPI:
     async def save_item_image(
         self, item_id: int, filename: str, data: bytes
     ) -> dict[str, Any]:
-        """保存上传的图片到 ``images/<pool>/<item>.<ext>`` 并回填藏品字段。"""
+        """保存上传的图片到 ``images/<pool>/<item>.<ext>`` 并回填藏品字段。
+
+        图片会先压缩（扩展名可能变化，如 png → jpg）；缺少 Pillow 时原样保存。
+        """
         item = await self.get_item(item_id)
         pool = await self.get_pool(item["pool_id"])
         suffix = Path(filename or "").suffix.lower()
@@ -291,6 +299,8 @@ class GachaAdminAPI:
             raise GachaAdminError(
                 "只支持 " + "、".join(IMAGE_EXTENSIONS) + " 格式的图片"
             )
+        with contextlib.suppress(PillowUnavailable):
+            data, suffix = compress_bytes(data, suffix)
         target_dir = self._images_dir(pool["key"])
         target_dir.mkdir(parents=True, exist_ok=True)
         target = target_dir / f"{item['key']}{suffix}"
@@ -302,13 +312,18 @@ class GachaAdminAPI:
     async def upload_pool_image(
         self, pool_id: int, filename: str, data: bytes
     ) -> dict[str, Any]:
-        """面板上传：按文件名建档（key=文件名主干），归入最低稀有度。"""
+        """面板上传：按文件名建档（key=文件名主干），归入最低稀有度。
+
+        图片会先压缩（扩展名可能变化）；缺少 Pillow 时原样保存。
+        """
         pool = await self.get_pool(pool_id)
         suffix = Path(filename or "").suffix.lower()
         if suffix not in IMAGE_EXTENSIONS:
             raise GachaAdminError(
                 "只支持 " + "、".join(IMAGE_EXTENSIONS) + " 格式的图片"
             )
+        with contextlib.suppress(PillowUnavailable):
+            data, suffix = compress_bytes(data, suffix)
         stem = _clean_stem(Path(filename or "").stem.strip())
         try:
             key = validate_key(stem, "藏品标识")
@@ -332,6 +347,81 @@ class GachaAdminAPI:
             pool["id"], key, stem, lowest["id"], image=image_field
         )
         return {"item": item, "image": image_field}
+
+    # ------------------------------------------------------------------
+    # 图片压缩（发送走 base64，大原图会显著拖慢抽卡发图）
+    # ------------------------------------------------------------------
+    async def compress_all_images(self) -> dict[str, Any]:
+        """压缩库内全部藏品图片（数据迁移），返回统计。
+
+        只处理 ``images/`` 相对路径的本地图片；URL 与缺失文件跳过；
+        扩展名变化时更新藏品字段并删除旧文件。
+        """
+        items: list[dict[str, Any]] = []
+        for pool in await self.store.list_pools():
+            page = 1
+            while True:
+                data = await self.store.list_items(
+                    pool["id"], page=page, page_size=100
+                )
+                items.extend(data["items"])
+                if page >= int(data["total_pages"]):
+                    break
+                page += 1
+        try:
+            plans, stats = await asyncio.to_thread(self._plan_compressions, items)
+        except PillowUnavailable as exc:
+            raise GachaAdminError(
+                f"运行环境缺少 Pillow，无法压缩图片：{exc}", status_code=500
+            ) from exc
+        for item_id, new_rel, _saved in plans:
+            await self.store.update_item(item_id, image=new_rel)
+        return {**stats, "updated": len(plans)}
+
+    def _plan_compressions(
+        self, items: list[dict[str, Any]]
+    ) -> tuple[list[tuple[int, str, int]], dict[str, int]]:
+        """逐张压缩并落盘，返回 ``[(藏品ID, 新相对路径, 释放字节), ...]`` 与统计。"""
+        stats: dict[str, int] = {
+            "compressed": 0,
+            "skipped": 0,
+            "missing": 0,
+            "saved_bytes": 0,
+        }
+        plans: list[tuple[int, str, int]] = []
+        prefix = f"{IMAGES_DIR_NAME}/"
+        for item in items:
+            image = str(item.get("image") or "").strip()
+            if not image or image.lower().startswith(("http://", "https://")):
+                continue
+            if not image.startswith(prefix):
+                stats["skipped"] += 1
+                continue
+            path = self.data_dir / image
+            if not path.is_file():
+                stats["missing"] += 1
+                continue
+            data = path.read_bytes()
+            try:
+                new_data, suffix = compress_bytes(data, path.suffix)
+            except PillowUnavailable:
+                raise
+            except Exception:
+                stats["skipped"] += 1
+                continue
+            if suffix == path.suffix.lower() and len(new_data) == len(data):
+                stats["skipped"] += 1
+                continue
+            new_rel = f"{image.rsplit('/', 1)[0]}/{path.stem}{suffix}"
+            (self.data_dir / new_rel).write_bytes(new_data)
+            if suffix != path.suffix.lower():
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            saved = len(data) - len(new_data)
+            stats["compressed"] += 1
+            stats["saved_bytes"] += max(0, saved)
+            plans.append((int(item["id"]), new_rel, saved))
+        return plans, stats
 
     # ------------------------------------------------------------------
     # 目录导入（引擎与内容分离：图片包放到 packs/<目录>/ 即可被发现）
@@ -565,11 +655,21 @@ class GachaAdminAPI:
         return found
 
     def _copy_pack_image(self, source: Path, pool_key: str, item_key: str) -> str:
-        """把待导入图片复制到 ``images/<pool>/<key>.<ext>``，返回相对路径。"""
+        """把待导入图片压缩后复制到 ``images/<pool>/<key>.<ext>``，返回相对路径。
+
+        压缩输出扩展名可能变化（如 png → jpg/webp）；缺少 Pillow 或坏图时
+        原样复制。
+        """
         target_dir = self._images_dir(pool_key)
         target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / f"{item_key}{source.suffix.lower()}"
-        shutil.copyfile(source, target)
+        data = source.read_bytes()
+        suffix = source.suffix.lower()
+        try:
+            data, suffix = compress_bytes(data, suffix)
+        except PillowUnavailable:
+            suffix = source.suffix.lower()
+        target = target_dir / f"{item_key}{suffix}"
+        target.write_bytes(data)
         return f"{IMAGES_DIR_NAME}/{pool_key}/{target.name}"
 
     # ------------------------------------------------------------------

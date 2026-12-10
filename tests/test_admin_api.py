@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import io
 import shutil
 import sys
 import tempfile
@@ -517,6 +518,89 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             len(list((self._tmpdir / "packs" / "keep").glob("*.png"))), 2
         )
+
+    # ------------------------------------------------------------------
+    # 图片压缩
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _big_noise_png() -> bytes:
+        import os
+
+        from PIL import Image
+
+        img = Image.frombytes("RGB", (1600, 2000), os.urandom(1600 * 2000 * 3))
+        buffer = io.BytesIO()
+        img.save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    async def test_import_compresses_large_images(self):
+        self._make_pack("big", None, files=0)
+        pack_dir = self._tmpdir / "packs" / "big"
+        data = self._big_noise_png()
+        (pack_dir / "big_image.png").write_bytes(data)
+
+        result = await self.admin.import_pack("big")
+        item = result["pool_items"][0]
+        self.assertEqual(item["key"], "big")
+        self.assertTrue(item["image"].endswith(".jpg"), item["image"])
+        stored = self._tmpdir / item["image"]
+        self.assertTrue(stored.is_file())
+        self.assertLess(stored.stat().st_size, len(data))
+
+    async def test_save_item_image_compresses(self):
+        data = self._big_noise_png()
+        result = await self.admin.save_item_image(
+            self.item["id"], "photo.PNG", data
+        )
+        self.assertTrue(result["image"].endswith(".jpg"), result["image"])
+        stored = self._tmpdir / result["image"]
+        self.assertTrue(stored.is_file())
+        self.assertLess(stored.stat().st_size, len(data))
+
+    async def test_compress_all_images_migrates_fields(self):
+        target_dir = self._tmpdir / "images" / "demo"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        data = self._big_noise_png()
+        (target_dir / "card.png").write_bytes(data)
+        await self.store.update_item(self.item["id"], image="images/demo/card.png")
+        url_item = await self.store.create_item(
+            self.pool["id"],
+            "urlcard",
+            "URL卡",
+            self.rarity_ids["普卡"],
+            image="https://example.com/a.png",
+        )
+        gone_item = await self.store.create_item(
+            self.pool["id"],
+            "gonecard",
+            "失踪卡",
+            self.rarity_ids["普卡"],
+            image="images/demo/gone.png",
+        )
+
+        result = await self.admin.compress_all_images()
+        self.assertEqual(result["compressed"], 1)
+        self.assertEqual(result["missing"], 1)
+        self.assertEqual(result["updated"], 1)
+        self.assertGreater(result["saved_bytes"], 0)
+
+        updated = await self.store.get_item(self.item["id"])
+        self.assertTrue(updated["image"].endswith(".jpg"), updated["image"])
+        self.assertFalse((target_dir / "card.png").exists())
+        self.assertTrue((self._tmpdir / updated["image"]).is_file())
+        # URL 与缺失文件不受影响
+        self.assertEqual(
+            (await self.store.get_item(url_item["id"]))["image"],
+            "https://example.com/a.png",
+        )
+        self.assertEqual(
+            (await self.store.get_item(gone_item["id"]))["image"],
+            "images/demo/gone.png",
+        )
+        # 再跑一遍：已是压缩图 → 跳过
+        again = await self.admin.compress_all_images()
+        self.assertEqual(again["compressed"], 0)
+        self.assertGreaterEqual(again["skipped"], 1)
 
     async def test_import_zip_rejects_traversal_and_bad_archive(self):
         data = self._build_zip({"../evil.png": b"evil"})

@@ -2,7 +2,7 @@ name: astrbot_plugin_collection_gacha
 display_name: 收藏集抽卡
 short_desc: 卡池自选 · 权重抽取 · 图鉴背包 · 积分转赠 · 面板管理
 desc: 以「收藏集」为主题的抽卡插件：一个卡池就是一套收藏集，卡片按稀有度与权重随机抽取，允许重复并可转赠。积分计费走「积分中心」的预留-结算-对账状态机；卡池、稀有度、藏品、权重、价格与按 QQ 管理全部可以在「积分中心」面板完成，图片素材后期按目录导入（引擎与内容分离）。
-version: v1.2.3
+version: v1.3.0
 author: zcz712
 contributors:
   - name: 涨伥子
