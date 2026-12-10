@@ -426,7 +426,8 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
                 archive.writestr(name, data)
         return buffer.getvalue()
 
-    async def test_import_zip_multi_pack_skips_videos(self):
+    async def test_import_zip_one_pack_skips_videos(self):
+        """整个 zip 是一个收藏集：子目录是藏品，视频等非图片被忽略。"""
         data = self._build_zip(
             {
                 "今天穿什么/今天穿什么_image.png": b"png-1",
@@ -437,35 +438,64 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
             }
         )
         result = await self.admin.import_zip("闪耀.zip", data)
-        added = {item["name"]: item["images"] for item in result["added"]}
-        self.assertEqual(added, {"今天穿什么": 1, "织梦": 1})
+        self.assertEqual(
+            result["added"], [{"name": "闪耀", "images": 2}]
+        )
         self.assertIn("织梦/织梦_video.mp4", result["skipped"])
         self.assertIn("说明.txt", result["skipped"])
-        pack_names = {pack["name"] for pack in result["packs"]}
-        self.assertIn("今天穿什么", pack_names)
-        # 视频与 txt 不落盘，图片和 pack.json 落盘
-        dream = self._tmpdir / "packs" / "织梦"
-        self.assertTrue((dream / "织梦_image.jpg").is_file())
-        self.assertTrue((dream / "pack.json").is_file())
-        self.assertFalse((dream / "织梦_video.mp4").exists())
+        pack_root = self._tmpdir / "packs" / "闪耀"
+        self.assertTrue((pack_root / "今天穿什么" / "今天穿什么_image.png").is_file())
+        self.assertTrue((pack_root / "织梦" / "pack.json").is_file())
+        self.assertFalse((pack_root / "织梦" / "织梦_video.mp4").exists())
         self.assertFalse((self._tmpdir / "packs" / "说明.txt").exists())
+        # 待导入列表递归统计图片数
+        packs = await self.admin.list_packs()
+        shine = next(pack for pack in packs if pack["name"] == "闪耀")
+        self.assertEqual(shine["images"], 2)
 
-    async def test_import_zip_root_images_use_zip_name(self):
+    async def test_import_zip_wrapper_dirs_and_root_images(self):
+        """多余的顶层包装目录被吸收；根部散图计入同一个包。"""
         data = self._build_zip(
             {
-                "solo_image.png": b"png",
-                "nested/deep.png": b"deep",
+                "闪耀/闪耀/今天穿什么/今天穿什么_image.png": b"png-1",
+                "solo.png": b"png-2",
             }
         )
         result = await self.admin.import_zip("stage.zip", data)
-        added = {item["name"]: item["images"] for item in result["added"]}
-        self.assertEqual(added, {"stage": 1, "nested": 1})
+        self.assertEqual(result["added"], [{"name": "stage", "images": 2}])
         self.assertTrue(
-            (self._tmpdir / "packs" / "stage" / "solo_image.png").is_file()
+            (
+                self._tmpdir / "packs" / "stage" / "闪耀" / "闪耀"
+                / "今天穿什么" / "今天穿什么_image.png"
+            ).is_file()
         )
-        self.assertTrue(
-            (self._tmpdir / "packs" / "nested" / "deep.png").is_file()
+        self.assertTrue((self._tmpdir / "packs" / "stage" / "solo.png").is_file())
+
+    async def test_import_shine_pack_aggregates_subdirectories(self):
+        """用户场景端到端：闪耀.zip → 一个卡池，每个套装子目录一个藏品。"""
+        entries: dict[str, bytes] = {}
+        for name in ("今天穿什么", "织梦", "幽蓝"):
+            entries[f"闪耀/{name}/{name}_image.png"] = f"png-{name}".encode()
+        entries["闪耀/织梦/织梦_video.mp4"] = b"video"
+        result = await self.admin.import_zip("闪耀.zip", self._build_zip(entries))
+        self.assertEqual(result["added"], [{"name": "闪耀", "images": 3}])
+
+        imported = await self.admin.import_pack("闪耀")
+        pool = imported["pool"]
+        self.assertEqual(pool["key"], "闪耀")
+        self.assertEqual(pool["name"], "闪耀")
+        self.assertEqual(imported["created"], 3)
+        keys = {item["key"]: item for item in imported["pool_items"]}
+        self.assertEqual(
+            sorted(keys), ["今天穿什么", "幽蓝", "织梦"]
         )
+        self.assertEqual(keys["织梦"]["image"], "images/闪耀/织梦.png")
+        image_file = self._tmpdir / "images" / "闪耀" / "织梦.png"
+        self.assertTrue(image_file.is_file())
+        # 待导入包目录保留（不强制删除），面板仍能看到它
+        packs = await self.admin.list_packs()
+        shine = next(pack for pack in packs if pack["name"] == "闪耀")
+        self.assertEqual(shine["images"], 3)
 
     async def test_import_zip_rejects_traversal_and_bad_archive(self):
         data = self._build_zip({"../evil.png": b"evil"})

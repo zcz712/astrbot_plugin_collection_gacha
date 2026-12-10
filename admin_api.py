@@ -348,7 +348,7 @@ class GachaAdminAPI:
                 continue
             images = [
                 path
-                for path in entry.iterdir()
+                for path in entry.rglob("*")
                 if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
             ]
             manifest_path = entry / PACK_MANIFEST
@@ -400,7 +400,13 @@ class GachaAdminAPI:
     ) -> dict[str, Any]:
         """把 ``packs/<目录名>/`` 导入为一个默认关闭的新卡池。
 
-        无 ``pack.json`` 时每张图生成一个藏品、默认最低稀有度；
+        无 ``pack.json`` 时（默认最低稀有度）：
+
+        - 包根的散图：每张图一个藏品，标识取文件名主干（去掉 ``_image`` 后缀）；
+        - 含图片的子目录：每个目录一个藏品，标识取目录名，图片取目录内
+          文件名排序第一张（子目录里多余图片忽略，可在面板里补传）；
+        - 只含子目录、不含直接图片的中间包装目录自动跳过。
+
         有 ``pack.json`` 时按清单建稀有度与藏品（清单里的文件必须存在）。
         """
         pack_dir, manifest = self._load_pack_manifest(pack_name)
@@ -472,19 +478,31 @@ class GachaAdminAPI:
                 )
                 created.append(item)
         else:
+            targets: list[tuple[str, Path]] = []
+            # 包根散图：每图一个藏品
             for path in sorted(pack_dir.iterdir()):
                 if not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
                     continue
                 stem = _clean_stem(path.stem)
-                if not stem:
+                if stem:
+                    targets.append((stem, path))
+                else:
                     skipped.append(path.name)
-                    continue
+            # 含图子目录：每目录一个藏品（递归吸收多余的顶层包装目录）
+            for sub in sorted(p for p in pack_dir.iterdir() if p.is_dir()):
+                for directory, images in self._image_dirs(sub):
+                    stem = _clean_stem(directory.name)
+                    if stem and images:
+                        targets.append((stem, images[0]))
+                    elif not stem:
+                        skipped.append(directory.name)
+            for stem, source in targets:
                 unique_key = stem
                 serial = 2
                 while any(item["key"] == unique_key for item in created):
                     unique_key = f"{stem}-{serial}"
                     serial += 1
-                image_field = self._copy_pack_image(path, pool["key"], unique_key)
+                image_field = self._copy_pack_image(source, pool["key"], unique_key)
                 item = await self.store.create_item(
                     pool["id"],
                     unique_key,
@@ -502,6 +520,25 @@ class GachaAdminAPI:
             "packs": self._discover_packs(),
         }
 
+    @staticmethod
+    def _image_dirs(directory: Path) -> list[tuple[Path, list[Path]]]:
+        """递归找出目录树里每个**直接**含图片的目录及其图片列表。
+
+        只含子目录的包装目录（如「闪耀/闪耀/」）不会产出藏品，
+        真正装图的叶子目录各自成为一个藏品。
+        """
+        direct = sorted(
+            path
+            for path in directory.iterdir()
+            if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
+        )
+        found: list[tuple[Path, list[Path]]] = []
+        if direct:
+            found.append((directory, direct))
+        for sub in sorted(p for p in directory.iterdir() if p.is_dir()):
+            found.extend(GachaAdminAPI._image_dirs(sub))
+        return found
+
     def _copy_pack_image(self, source: Path, pool_key: str, item_key: str) -> str:
         """把待导入图片复制到 ``images/<pool>/<key>.<ext>``，返回相对路径。"""
         target_dir = self._images_dir(pool_key)
@@ -514,11 +551,12 @@ class GachaAdminAPI:
     # zip 导入（面板上传压缩包 → 解压到 packs/ → 再走「待导入」）
     # ------------------------------------------------------------------
     async def import_zip(self, filename: str, data: bytes) -> dict[str, Any]:
-        """把上传的 zip 解压到 ``packs/``，忽略视频等非图片文件。
+        """把上传的 zip 整体解压为 ``packs/<zip名>/`` 的一个待导入包。
 
-        - zip 顶层每个目录对应一个待导入包（如「闪耀.zip」里的一堆套装目录）；
-        - 图片直接放在 zip 根部时，归入以 zip 文件名命名的一个包；
-        - 保留 ``pack.json`` 清单，其余非图片文件跳过；
+        一个 zip 就是一个收藏集（卡池）：
+
+        - zip 内的目录层级原样保留（多余的顶层包装目录不影响导入）；
+        - 忽略视频等非图片文件，保留 ``pack.json`` 清单；
         - 拒绝路径穿越（``..`` / 绝对路径）与超大压缩包。
         """
         if len(data) > MAX_ZIP_BYTES:
@@ -534,8 +572,8 @@ class GachaAdminAPI:
 
     def _import_zip_sync(self, stem: str, data: bytes) -> dict[str, Any]:
         packs_root = self._packs_root()
-        images_by_pack: dict[str, int] = {}
-        manifests: set[str] = set()
+        image_count = 0
+        has_manifest = False
         skipped: list[str] = []
         total_uncompressed = 0
         try:
@@ -560,38 +598,24 @@ class GachaAdminAPI:
                     ):
                         skipped.append(name)
                         continue
-                    if len(parts) > 1:
-                        pack_name = _safe_pack_name(parts[0])
-                        rel_parts = parts[1:]
-                    else:
-                        pack_name = stem
-                        rel_parts = parts
-                    if not pack_name or not rel_parts:
-                        skipped.append(name)
-                        continue
-                    leaf = rel_parts[-1]
+                    leaf = parts[-1]
                     suffix = Path(leaf).suffix.lower()
                     if suffix not in IMAGE_EXTENSIONS and leaf != PACK_MANIFEST:
                         # 忽略视频等非图片文件
                         skipped.append(name)
                         continue
-                    target = packs_root.joinpath(pack_name, *rel_parts)
+                    target = packs_root.joinpath(stem, *parts)
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(archive.read(info))
                     if suffix in IMAGE_EXTENSIONS:
-                        images_by_pack[pack_name] = (
-                            images_by_pack.get(pack_name, 0) + 1
-                        )
+                        image_count += 1
                     else:
-                        manifests.add(pack_name)
+                        has_manifest = True
         except zipfile.BadZipFile:
             raise
-        for pack_name in manifests:
-            images_by_pack.setdefault(pack_name, 0)
-        added = [
-            {"name": pack_name, "images": images_by_pack[pack_name]}
-            for pack_name in sorted(images_by_pack)
-        ]
+        added: list[dict[str, Any]] = []
+        if image_count or has_manifest:
+            added.append({"name": stem, "images": image_count})
         return {
             "added": added,
             "skipped": skipped[:20],
