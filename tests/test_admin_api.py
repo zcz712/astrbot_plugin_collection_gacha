@@ -492,10 +492,31 @@ class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(keys["织梦"]["image"], "images/闪耀/织梦.png")
         image_file = self._tmpdir / "images" / "闪耀" / "织梦.png"
         self.assertTrue(image_file.is_file())
-        # 待导入包目录保留（不强制删除），面板仍能看到它
-        packs = await self.admin.list_packs()
-        shine = next(pack for pack in packs if pack["name"] == "闪耀")
-        self.assertEqual(shine["images"], 3)
+        # 导入完成即清理包目录：图片已在 images/ 里，源文件不再占空间
+        self.assertFalse((self._tmpdir / "packs" / "闪耀").exists())
+        cleaned = imported["cleaned"]
+        self.assertEqual(cleaned["removed_files"], 3)
+        self.assertGreater(cleaned["bytes"], 0)
+        self.assertEqual(await self.admin.list_packs(), [])
+
+    async def test_import_failure_keeps_pack_dir(self):
+        """导入中途失败时保留包目录，便于修复后重试。"""
+        self._make_pack("keep", None, files=2)
+        original = self.store.create_item
+
+        async def failing_create_item(*args, **kwargs):
+            raise RuntimeError("disk broken")
+
+        self.store.create_item = failing_create_item  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(RuntimeError):
+                await self.admin.import_pack("keep")
+        finally:
+            self.store.create_item = original  # type: ignore[method-assign]
+        self.assertTrue((self._tmpdir / "packs" / "keep").is_dir())
+        self.assertEqual(
+            len(list((self._tmpdir / "packs" / "keep").glob("*.png"))), 2
+        )
 
     async def test_import_zip_rejects_traversal_and_bad_archive(self):
         data = self._build_zip({"../evil.png": b"evil"})

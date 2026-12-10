@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import re
@@ -512,13 +513,37 @@ class GachaAdminAPI:
                 )
                 created.append(item)
 
-        return {
+        # 导入完成后清理包目录：图片已复制到 images/，源文件不再占用空间；
+        # 导入中途失败时不会走到这里，包目录保留以便修复后重试。
+        cleaned = self._cleanup_pack_dir(pack_dir)
+        result = {
             "pool": pool,
             "created": len(created),
             "pool_items": created,
             "skipped": skipped,
             "packs": self._discover_packs(),
         }
+        if cleaned is not None:
+            result["cleaned"] = cleaned
+        return result
+
+    @staticmethod
+    def _cleanup_pack_dir(pack_dir: Path) -> dict[str, int] | None:
+        """删除已导入的待导入包目录，返回清理的文件数与字节数。"""
+        if not pack_dir.is_dir():
+            return None
+        removed_files = 0
+        removed_bytes = 0
+        for path in pack_dir.rglob("*"):
+            if path.is_file():
+                removed_files += 1
+                with contextlib.suppress(OSError):
+                    removed_bytes += path.stat().st_size
+        shutil.rmtree(pack_dir, ignore_errors=True)
+        if pack_dir.exists():
+            logger.warning("抽卡：导入后清理包目录失败：%s", pack_dir)
+            return None
+        return {"removed_files": removed_files, "bytes": removed_bytes}
 
     @staticmethod
     def _image_dirs(directory: Path) -> list[tuple[Path, list[Path]]]:
