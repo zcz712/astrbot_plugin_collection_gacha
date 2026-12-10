@@ -1,0 +1,43 @@
+{
+  "image_send_mode": {
+    "type": "string",
+    "description": "抽卡发图方式",
+    "hint": "best=单抽发图、十连只发最高稀有度一张；all=每次抽卡发全部图片（十连会连发多张）；none=只发文字结果。",
+    "default": "best",
+    "options": [
+      {
+        "label": "发图（十连发最高稀有度）",
+        "value": "best"
+      },
+      {
+        "label": "全部发图",
+        "value": "all"
+      },
+      {
+        "label": "不发图",
+        "value": "none"
+      }
+    ]
+  },
+  "draw_cooldown_seconds": {
+    "type": "int",
+    "description": "同一用户两次抽卡的间隔（秒）",
+    "hint": "用于防止刷屏与并发重复扣分；0 表示不限制。",
+    "default": 3,
+    "slider": {
+      "min": 0,
+      "max": 60,
+      "step": 1
+    }
+  },
+  "gift_code_ttl_seconds": {
+    "type": "int",
+    "description": "转赠确认码有效期（秒）",
+    "default": 120,
+    "slider": {
+      "min": 30,
+      "max": 600,
+      "step": 30
+    }
+  }
+}

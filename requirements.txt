@@ -1,0 +1,4 @@
+# 本插件只使用 Python 标准库。
+# Windows 没有系统 IANA 时区数据库，zoneinfo 需要 tzdata 才能解析
+# Asia/Shanghai 之类的时区名；Linux/macOS 自带，无需安装。
+tzdata; sys_platform == "win32"

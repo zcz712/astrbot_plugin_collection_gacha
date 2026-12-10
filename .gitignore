@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+tests/.tmp/
+.venv/
+.ruff_cache/

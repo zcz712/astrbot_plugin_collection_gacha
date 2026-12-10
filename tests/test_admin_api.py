@@ -1,0 +1,416 @@
+"""GachaAdminAPI 管理接口测试：卡池/稀有度/藏品 CRUD、导入、上传、按 QQ 管理。
+
+运行方式：
+
+    python tests/test_admin_api.py -v
+"""
+
+from __future__ import annotations
+
+import shutil
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+PLUGIN_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLUGIN_DIR))
+
+import stub_astrbot  # noqa: E402
+
+stub_astrbot.install()
+
+from admin_api import (  # noqa: E402
+    ADMIN_API_VERSION,
+    GachaAdminAPI,
+    GachaAdminError,
+)
+from store import GachaStore  # noqa: E402
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.moment = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        return self.moment
+
+    def advance(self, seconds: int) -> None:
+        self.moment += timedelta(seconds=seconds)
+
+
+class FakePlugin:
+    """GachaAdminAPI 需要的最小插件替身。"""
+
+    def __init__(self, data_dir: Path, store: GachaStore) -> None:
+        self._data_dir = data_dir
+        self.store = store
+
+    @property
+    def data_dir(self) -> Path:
+        return self._data_dir
+
+
+class AdminApiTestCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = Path(tempfile.mkdtemp(prefix="gacha-admin-"))
+        self.clock = Clock()
+        self.store = GachaStore(self._tmpdir / "collection.db", clock=self.clock)
+        self.plugin = FakePlugin(self._tmpdir, self.store)
+        self.admin = GachaAdminAPI(self.plugin)
+        self.assertEqual(GachaAdminAPI.ADMIN_API_VERSION, ADMIN_API_VERSION)
+        self.pool = await self.store.create_pool("demo", "测试池")
+        rarities = {
+            rarity["key"]: rarity["id"]
+            for rarity in await self.store.list_rarities(self.pool["id"])
+        }
+        self.rarity_ids = rarities
+        self.item = await self.store.create_item(
+            self.pool["id"], "card", "测试卡", rarities["R"]
+        )
+
+    async def asyncTearDown(self) -> None:
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # 概览与卡池
+    # ------------------------------------------------------------------
+    async def test_status_counts(self):
+        status = await self.admin.status()
+        self.assertEqual(status["pools"], 1)
+        self.assertEqual(status["items"], 1)
+        self.assertEqual(status["open_pools"], 0)
+
+    async def test_pool_crud(self):
+        pools = await self.admin.list_pools()
+        self.assertEqual(pools[0]["key"], "demo")
+        self.assertEqual(pools[0]["item_count"], 1)
+        self.assertEqual(len(pools[0]["rarities"]), 4)
+
+        created = await self.admin.create_pool(
+            {"key": "second", "name": "第二个池", "single_cost": 20, "status": "open"}
+        )
+        self.assertEqual(created["status"], "open")
+
+        updated = await self.admin.update_pool(
+            created["id"], {"name": "改名", "multi_cost": 180}
+        )
+        self.assertEqual(updated["name"], "改名")
+        self.assertEqual(updated["multi_cost"], 180)
+
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.update_pool(created["id"], {"status": "hidden"})
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        result = await self.admin.delete_pool(created["id"])
+        self.assertTrue(result["deleted"])
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.delete_pool(created["id"])
+        self.assertEqual(ctx.exception.status_code, 404)
+
+    async def test_delete_pool_blocked_after_issuance(self):
+        await self.store.apply_draw(
+            "default:10001",
+            self.pool["id"],
+            [
+                {
+                    "id": self.item["id"],
+                    "key": self.item["key"],
+                    "name": self.item["name"],
+                    "rarity_key": "R",
+                    "rarity_name": "R",
+                    "level": 1,
+                }
+            ],
+            request_id="draw-1",
+        )
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.delete_pool(self.pool["id"])
+        self.assertEqual(ctx.exception.status_code, 409)
+
+    async def test_create_pool_rejects_bad_payload(self):
+        with self.assertRaises(GachaAdminError):
+            await self.admin.create_pool({"key": "bad key", "name": "x"})
+        with self.assertRaises(GachaAdminError):
+            await self.admin.create_pool({"key": "ok", "name": ""})
+        with self.assertRaises(GachaAdminError):
+            await self.admin.create_pool({"key": "demo", "name": "重名"})
+
+    # ------------------------------------------------------------------
+    # 稀有度与藏品
+    # ------------------------------------------------------------------
+    async def test_replace_rarities(self):
+        result = await self.admin.replace_rarities(
+            self.pool["id"],
+            [
+                {"key": "R", "name": "普通", "level": 1, "weight": 90},
+                {"key": "SR", "name": "稀有", "level": 2, "weight": 10},
+            ],
+        )
+        self.assertEqual(
+            [rarity["key"] for rarity in result], ["R", "SR"]
+        )
+        # R 下已有藏品：从清单里去掉 R 的整体替换必须被拒绝
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.replace_rarities(
+                self.pool["id"],
+                [{"key": "SR", "name": "稀有", "level": 2, "weight": 10}],
+            )
+        self.assertEqual(ctx.exception.status_code, 409)
+        with self.assertRaises(GachaAdminError):
+            await self.admin.replace_rarities(self.pool["id"], [])
+        with self.assertRaises(GachaAdminError):
+            await self.admin.replace_rarities(
+                self.pool["id"], [{"key": "A", "weight": 0}]
+            )
+
+    async def test_item_crud(self):
+        created = await self.admin.create_item(
+            self.pool["id"],
+            {"key": "card2", "name": "第二张", "rarity_id": self.rarity_ids["SR"]},
+        )
+        self.assertEqual(created["rarity_key"], "SR")
+        updated = await self.admin.update_item(
+            created["id"], {"weight": 5, "enabled": False}
+        )
+        self.assertEqual(updated["weight"], 5)
+        self.assertFalse(updated["enabled"])
+        listed = await self.admin.list_items(
+            self.pool["id"], enabled_only=True
+        )
+        self.assertEqual(listed["total"], 1)  # card 仍启用
+        result = await self.admin.delete_item(created["id"])
+        self.assertTrue(result["deleted"])
+
+    async def test_item_errors(self):
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.update_item(99999, {"name": "x"})
+        self.assertEqual(ctx.exception.status_code, 404)
+        with self.assertRaises(GachaAdminError):
+            await self.admin.create_item(
+                self.pool["id"],
+                {"key": "card", "name": "重名", "rarity_id": self.rarity_ids["R"]},
+            )
+        # 已发出后不可删
+        await self.store.apply_draw(
+            "default:10001",
+            self.pool["id"],
+            [
+                {
+                    "id": self.item["id"],
+                    "key": self.item["key"],
+                    "name": self.item["name"],
+                    "rarity_key": "R",
+                    "rarity_name": "R",
+                    "level": 1,
+                }
+            ],
+            request_id="draw-del",
+        )
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.delete_item(self.item["id"])
+        self.assertEqual(ctx.exception.status_code, 409)
+
+    # ------------------------------------------------------------------
+    # 图片上传
+    # ------------------------------------------------------------------
+    async def test_save_item_image(self):
+        result = await self.admin.save_item_image(
+            self.item["id"], "photo.PNG", b"fake-png-bytes"
+        )
+        # 扩展名统一小写，文件名跟随藏品 key
+        self.assertEqual(result["image"], "images/demo/card.png")
+        stored = await self.store.get_item(self.item["id"])
+        self.assertEqual(stored["image"], "images/demo/card.png")
+        target = self._tmpdir / "images" / "demo" / "card.png"
+        self.assertTrue(target.is_file())
+        # image_file 能找回该文件
+        path = await self.admin.image_file(self.item["id"])
+        self.assertEqual(path.name, "card.png")
+
+    async def test_save_item_image_rejects_bad_extension(self):
+        with self.assertRaises(GachaAdminError):
+            await self.admin.save_item_image(
+                self.item["id"], "virus.exe", b"nope"
+            )
+
+    async def test_image_file_missing_and_remote(self):
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.image_file(self.item["id"])
+        self.assertEqual(ctx.exception.status_code, 404)
+        await self.store.update_item(self.item["id"], image="https://x/a.png")
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.image_file(self.item["id"])
+        self.assertEqual(ctx.exception.status_code, 404)
+
+    # ------------------------------------------------------------------
+    # 目录导入
+    # ------------------------------------------------------------------
+    def _make_pack(self, name: str, manifest: dict | None, files: int = 3) -> Path:
+        pack_dir = self._tmpdir / "packs" / name
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        for index in range(files):
+            (pack_dir / f"img{index:02d}.png").write_bytes(b"png")
+        if manifest is not None:
+            import json
+
+            (pack_dir / "pack.json").write_text(
+                json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+            )
+        return pack_dir
+
+    async def test_discover_and_import_plain_pack(self):
+        self._make_pack("luotianyi", None, files=3)
+        packs = await self.admin.list_packs()
+        self.assertEqual(len(packs), 1)
+        self.assertFalse(packs[0]["has_manifest"])
+        self.assertEqual(packs[0]["images"], 3)
+
+        result = await self.admin.import_pack("luotianyi")
+        pool = result["pool"]
+        self.assertEqual(pool["key"], "luotianyi")
+        self.assertEqual(pool["status"], "closed")
+        self.assertEqual(result["created"], 3)
+        listed = await self.store.list_items(pool["id"])
+        self.assertEqual(listed["total"], 3)
+        first = listed["items"][0]
+        self.assertEqual(first["rarity_key"], "R")  # 默认最低稀有度
+        self.assertEqual(first["image"], f"images/luotianyi/{first['key']}.png")
+        copied = self._tmpdir / "images" / "luotianyi" / f"{first['key']}.png"
+        self.assertTrue(copied.is_file())
+
+    async def test_import_pack_with_manifest(self):
+        self._make_pack(
+            "stage",
+            {
+                "name": "舞台收藏集",
+                "key": "stage",
+                "description": "舞台主题",
+                "single_cost": 20,
+                "rarities": [
+                    {"key": "R", "name": "R", "level": 1, "weight": 70},
+                    {"key": "SSR", "name": "SSR", "level": 3, "weight": 30},
+                ],
+                "items": [
+                    {
+                        "file": "img00.png",
+                        "key": "solo",
+                        "name": "独唱",
+                        "rarity": "SSR",
+                    },
+                    {
+                        "file": "img01.png",
+                        "key": "duet",
+                        "name": "合唱",
+                        "rarity": "R",
+                    },
+                ],
+            },
+            files=3,
+        )
+        result = await self.admin.import_pack("stage")
+        pool = result["pool"]
+        self.assertEqual(pool["name"], "舞台收藏集")
+        self.assertEqual(result["created"], 2)
+        items = {item["key"]: item for item in result["pool_items"]}
+        self.assertEqual(items["solo"]["rarity_key"], "SSR")
+
+    async def test_import_pack_rejects_missing_dir_and_bad_manifest(self):
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.import_pack("ghost")
+        self.assertEqual(ctx.exception.status_code, 404)
+        pack_dir = self._tmpdir / "packs" / "broken"
+        pack_dir.mkdir(parents=True)
+        (pack_dir / "pack.json").write_text("{broken", encoding="utf-8")
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.import_pack("broken")
+        self.assertEqual(ctx.exception.status_code, 400)
+        # 路径穿越被拒绝
+        with self.assertRaises(GachaAdminError):
+            await self.admin.import_pack("../escape")
+
+    async def test_import_manifest_item_without_file_gets_no_image(self):
+        self._make_pack(
+            "mixed",
+            {
+                "items": [
+                    {"file": "img00.png", "key": "withimg", "name": "有图"},
+                    {"file": "missing.png", "key": "nolist", "name": "无文件"},
+                ]
+            },
+            files=1,
+        )
+        result = await self.admin.import_pack("mixed")
+        self.assertEqual(result["created"], 2)
+        listed = {
+            item["key"]: item
+            for item in (await self.store.list_items(
+                result["pool"]["id"], page_size=50
+            ))["items"]
+        }
+        self.assertTrue(listed["withimg"]["image"])
+        self.assertEqual(listed["nolist"]["image"], "")
+
+    # ------------------------------------------------------------------
+    # 按 QQ 管理
+    # ------------------------------------------------------------------
+    async def _seed_user(self, owner: str = "default:10001") -> None:
+        await self.store.apply_draw(
+            owner,
+            self.pool["id"],
+            [
+                {
+                    "id": self.item["id"],
+                    "key": self.item["key"],
+                    "name": self.item["name"],
+                    "rarity_key": "R",
+                    "rarity_name": "R",
+                    "level": 1,
+                }
+            ],
+            cost=10,
+            request_id=f"draw-{owner}",
+        )
+        draw = await self.store.get_draw(f"draw-{owner}")
+        await self.store.set_draw_payment(draw["id"], "settled")
+
+    async def test_user_search_and_detail(self):
+        await self._seed_user()
+        users = await self.admin.search_users("10001")
+        self.assertEqual(users[0]["owner_key"], "default:10001")
+        detail = await self.admin.user_detail("default:10001")
+        self.assertEqual(detail["cards"], 1)
+        self.assertEqual(detail["inventory"]["total"], 1)
+        self.assertEqual(len(detail["recent_draws"]), 1)
+        self.assertEqual(detail["stats"]["spent"], 10)
+        with self.assertRaises(GachaAdminError):
+            await self.admin.user_detail("")
+
+    async def test_grant_revoke_block_clear(self):
+        granted = await self.admin.grant("default:10002", self.item["id"], 2)
+        self.assertEqual(len(granted["instance_ids"]), 2)
+        removed = await self.admin.revoke(granted["instance_ids"][0])
+        self.assertEqual(removed["removed"]["owner_key"], "default:10002")
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.revoke(99999)
+        self.assertEqual(ctx.exception.status_code, 404)
+        blocked = await self.admin.set_block("default:10002", True, "作弊")
+        self.assertTrue(blocked["blocked"])
+        detail = await self.admin.user_detail("default:10002")
+        self.assertIsNotNone(detail["block"])
+        cleared = await self.admin.clear_user("default:10002")
+        self.assertEqual(cleared["removed"], 1)
+        await self.admin.set_block("default:10002", False)
+        detail = await self.admin.user_detail("default:10002")
+        self.assertIsNone(detail["block"])
+
+    async def test_wrap_maps_status_code(self):
+        with self.assertRaises(GachaAdminError) as ctx:
+            await self.admin.create_pool({"key": "demo", "name": "重复"})
+        self.assertEqual(ctx.exception.status_code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
