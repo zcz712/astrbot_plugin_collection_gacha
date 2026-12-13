@@ -82,8 +82,8 @@ except ImportError:  # 测试环境直接以顶层模块导入
 
 # 合并转发（聊天记录）目前只有 OneBot v11（aiocqhttp）适配器支持
 FORWARD_PLATFORMS = {"aiocqhttp"}
-NODE_TITLE_MAX = 40
-"""聊天记录节点外显名字的最大长度。"""
+RECORD_SENDER = "🎴收藏集抽卡"
+"""聊天记录节点统一的外显昵称；标题行放在正文首行，预览与点开保持一致。"""
 COLLECTION_NODE_LINES = 20
 """图鉴单个节点里最多列出的藏品行数，超出自动拆成多个节点。"""
 
@@ -297,17 +297,6 @@ class CollectionGachaPlugin(Star):
     # 聊天记录（合并转发）
     # ------------------------------------------------------------------
     @staticmethod
-    def _node_title(title: str) -> str:
-        """节点外显名字：取标题首行，超长截断。"""
-        stripped = title.strip()
-        first_line = stripped.splitlines()[0].strip() if stripped else ""
-        if not first_line:
-            return "…"
-        if len(first_line) > NODE_TITLE_MAX:
-            return first_line[:NODE_TITLE_MAX] + "…"
-        return first_line
-
-    @staticmethod
     def _image_component(resolved: str):
         if resolved.startswith("http"):
             return Image.fromURL(resolved)
@@ -316,18 +305,21 @@ class CollectionGachaPlugin(Star):
     async def _send_record(
         self, event: AstrMessageEvent, nodes: list[tuple[str, str, tuple]]
     ) -> bool:
-        """把 ``(标题, 正文, 图片字段)`` 节点列表作为聊天记录发送。
+        """把 ``(标题行, 正文行, 图片字段)`` 节点列表作为聊天记录发送。
 
-        返回是否成功。平台不支持或发送异常时返回 False，调用方回退为文本；
-        不用 ``yield`` 发送是为了在失败时能感知并补发文本。
+        节点的昵称位统一用 :data:`RECORD_SENDER`，标题行放进正文首行：
+        QQ 卡片的预览摘要取自首条消息，这样预览与点开后的内容保持一致，
+        正文也不依赖昵称小字。返回是否成功；平台不支持或发送异常时返回
+        False，调用方回退为文本。
         """
         if not nodes or event.get_platform_name() not in FORWARD_PLATFORMS:
             return False
         components = []
         for title, body, images in nodes:
+            parts = [part for part in (title, body) if part]
             content = []
-            if body:
-                content.append(Plain(body))
+            if parts:
+                content.append(Plain("\n".join(parts)))
             for image in images:
                 resolved = self.resolve_image(str(image))
                 if resolved:
@@ -337,7 +329,7 @@ class CollectionGachaPlugin(Star):
             components.append(
                 Node(
                     uin=str(event.get_self_id() or "0"),
-                    name=self._node_title(title),
+                    name=RECORD_SENDER,
                     content=content,
                 )
             )
@@ -520,13 +512,10 @@ class CollectionGachaPlugin(Star):
             for item in group:
                 if item["owned"]:
                     count = int(item["owned"])
-                    lines.append(
-                        f"{item['name']} ×{count}"
-                        if count > 1
-                        else str(item["name"])
-                    )
+                    count_text = f" ×{count}" if count > 1 else ""
+                    lines.append(f"✅ {item['name']}{count_text}")
                 else:
-                    lines.append(f"？{item['name']}")
+                    lines.append(f"❓ {item['name']}")
             chunks = [
                 lines[start : start + COLLECTION_NODE_LINES]
                 for start in range(0, len(lines), COLLECTION_NODE_LINES)
@@ -788,7 +777,8 @@ class CollectionGachaPlugin(Star):
                 images = (str(item["image"]),)
             if index == count:
                 body = "\n".join([body, *tail_lines])
-            nodes.append((title, body, images))
+            # 标题只在首节点正文里出现，避免每条消息重复
+            nodes.append((title if index == 1 else "", body, images))
         return nodes
 
     def _render_draw_text(self, outcome: DrawOutcome) -> str:

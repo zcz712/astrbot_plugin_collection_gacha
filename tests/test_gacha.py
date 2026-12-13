@@ -413,17 +413,19 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "")
         self.assertEqual(images, [])
         nodes = record_nodes(event)
-        # 发图模式 none：每张卡一个纯文字节点
+        # 发图模式 none：每张卡一个纯文字节点，昵称位统一、标题只在首节点
         self.assertEqual(len(nodes), 10)
         for node in nodes:
-            self.assertEqual(node.name, "🎴「测试池」10 连抽")
+            self.assertEqual(node.name, main.RECORD_SENDER)
         bodies = [
             "\n".join(
                 getattr(component, "text", "") for component in node.content
             )
             for node in nodes
         ]
-        self.assertTrue(bodies[0].startswith("1. "), bodies[0])
+        self.assertTrue(bodies[0].startswith("🎴「测试池」10 连抽"), bodies[0])
+        self.assertIn("1. ", bodies[0])
+        self.assertTrue(bodies[1].startswith("2. "), bodies[1])
         self.assertIn("10. ", bodies[-1])
         # 消耗与提示附在最后一个节点
         self.assertIn("本次消耗 100 积分", bodies[-1])
@@ -441,12 +443,17 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "")
         nodes = record_nodes(event)
         self.assertEqual(len(nodes), 5)
-        self.assertEqual(nodes[0].name, "🎴「测试池」5 连抽")
-        last_body = "\n".join(
-            getattr(component, "text", "") for component in nodes[-1].content
-        )
-        self.assertIn("5. ", last_body)
-        self.assertIn("本次消耗 50 积分", last_body)
+        self.assertEqual(nodes[0].name, main.RECORD_SENDER)
+        bodies = [
+            "\n".join(
+                getattr(component, "text", "") for component in node.content
+            )
+            for node in nodes
+        ]
+        self.assertTrue(bodies[0].startswith("🎴「测试池」5 连抽"), bodies[0])
+        self.assertIn("1. ", bodies[0])
+        self.assertIn("5. ", bodies[-1])
+        self.assertIn("本次消耗 50 积分", bodies[-1])
         bag = await self.plugin.store.inventory("aiocqhttp:10001")
         self.assertEqual(bag["total"], 5)
         self.assertEqual(fake.users["aiocqhttp:10001"]["points"], 950)
@@ -457,7 +464,12 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         event = FakeEvent("抽卡 5 测试池")
         await self.run_cmd(self.plugin.cmd_draw, event)
         nodes = record_nodes(event)
-        self.assertEqual(nodes[0].name, "🎴「测试池」5 连抽")
+        self.assertEqual(len(nodes), 5)
+        self.assertEqual(nodes[0].name, main.RECORD_SENDER)
+        first_body = "\n".join(
+            getattr(component, "text", "") for component in nodes[0].content
+        )
+        self.assertTrue(first_body.startswith("🎴「测试池」5 连抽"), first_body)
 
     async def test_count_draw_falls_back_when_send_fails(self):
         plugin = self.new_plugin(image_send_mode="best")
@@ -708,10 +720,10 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已收集 1/1 种", record)
         self.assertIn("普卡 1/1", record)
         self.assertIn("测试卡", record)
-        # 未拥有者看到 ？标记
+        # 未拥有者看到 ❓ 标记
         event = FakeEvent("图鉴", sender_id="10002")
         await self.run_cmd(self.plugin.cmd_collection, event)
-        self.assertIn("？测试卡", record_text(event))
+        self.assertIn("❓ 测试卡", record_text(event))
 
     async def test_collection_splits_long_rarity_nodes(self):
         self.register_points()
@@ -726,9 +738,9 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
             )
         event = FakeEvent("图鉴")
         await self.run_cmd(self.plugin.cmd_collection, event)
-        titles = [node.name for node in record_nodes(event)]
-        self.assertTrue(any("（1/2）" in title for title in titles), titles)
-        self.assertTrue(any("（2/2）" in title for title in titles), titles)
+        record = record_text(event)
+        self.assertIn("普卡 0/26（1/2）", record)
+        self.assertIn("普卡 0/26（2/2）", record)
 
     async def test_bag_record_and_paging(self):
         self.register_points(points=100)
@@ -740,18 +752,23 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "")
         nodes = record_nodes(event)
         self.assertEqual(len(nodes), 11)  # 汇总 + 10 件
-        self.assertEqual(nodes[0].name, "🎒背包 第 1/2 页")
+        self.assertEqual(nodes[0].name, main.RECORD_SENDER)
         record = record_text(event)
+        self.assertIn("🎒背包 第 1/2 页", record)
         self.assertIn("共 20 件藏品", record)
         self.assertIn("发送「背包 2」查看下一页", record)
         self.assertIn("抽卡获得", record)
-        self.assertEqual(nodes[1].name.startswith("#"), True)
+        first_item = "\n".join(
+            getattr(c, "text", "") for c in nodes[1].content
+        )
+        self.assertTrue(first_item.startswith("#"), first_item)
         # 第二页
         event = FakeEvent("背包 2")
         await self.run_cmd(self.plugin.cmd_bag, event)
         nodes = record_nodes(event)
         self.assertEqual(len(nodes), 11)
-        self.assertEqual(nodes[0].name, "🎒背包 第 2/2 页")
+        self.assertEqual(nodes[0].name, main.RECORD_SENDER)
+        self.assertIn("🎒背包 第 2/2 页", record_text(event))
         self.assertNotIn("查看下一页", record_text(event))
 
     async def test_bag_empty_is_plain_text(self):
