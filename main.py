@@ -421,15 +421,33 @@ class CollectionGachaPlugin(Star):
 
     @filter.command("图鉴")
     async def cmd_collection(self, event: AstrMessageEvent):
-        """查看卡池收藏进度：图鉴 [卡池]。"""
+        """查看卡池收藏进度：图鉴 [卡池序号]，序号见「卡池」指令。"""
         key = self._user_key(event)
-        words = self._payload(event, ("图鉴",)).split()
-        pool = await self._resolve_pool(words[0] if words else "")
-        if pool is None:
-            yield event.plain_result(
-                "请指定卡池：图鉴 <卡池名>\n开放卡池见「卡池」指令。"
-            )
+        open_pools = await self._store.list_pools(only_open=True)
+        if not open_pools:
+            yield event.plain_result("当前没有开放中的卡池。")
             return
+        words = self._payload(event, ("图鉴",)).split()
+        if not words:
+            if len(open_pools) > 1:
+                listing = "\n".join(
+                    f"{index}. {pool['name']}"
+                    for index, pool in enumerate(open_pools, start=1)
+                )
+                yield event.plain_result(
+                    f"有多个开放卡池，请指定序号：\n{listing}\n用法：图鉴 卡池序号"
+                )
+                return
+            index = 1
+        else:
+            token = words[0]
+            if not token.isdigit() or not 1 <= int(token) <= len(open_pools):
+                yield event.plain_result(
+                    f"卡池序号需为 1-{len(open_pools)}（见「卡池」指令）。"
+                )
+                return
+            index = int(token)
+        pool = open_pools[index - 1]
         detail = await self._store.collection(pool["id"], key)
         items = detail["items"]
         total = len(items)

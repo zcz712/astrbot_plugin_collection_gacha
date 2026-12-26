@@ -744,6 +744,34 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         await self.run_cmd(self.plugin.cmd_collection, event)
         self.assertIn("❓ 测试卡", record_text(event))
 
+    async def test_collection_index_and_errors(self):
+        self.register_points()
+        await self.setup_pool(single=0)
+        await self.plugin.store.create_pool("demo2", "测试池二")
+        await self.plugin.store.update_pool(
+            (await self.plugin.store.get_pool("demo2"))["id"], status="open"
+        )
+        # 多池未指定 → 列出序号
+        text, _ = await self.run_cmd(self.plugin.cmd_collection, FakeEvent("图鉴"))
+        self.assertIn("请指定序号", text)
+        self.assertIn("1. 测试池", text)
+        self.assertIn("2. 测试池二", text)
+        # 按序号查看
+        event = FakeEvent("图鉴 1")
+        text, _ = await self.run_cmd(self.plugin.cmd_collection, event)
+        self.assertEqual(text, "")
+        self.assertIn("📖图鉴「测试池」", record_text(event))
+        text, _ = await self.run_cmd(
+            self.plugin.cmd_collection, FakeEvent("图鉴 2")
+        )
+        self.assertIn("还没有录入藏品", text)  # 测试池二没有藏品
+        # 序号越界 / 非数字
+        for message in ("图鉴 3", "图鉴 0", "图鉴 测试池"):
+            text, _ = await self.run_cmd(
+                self.plugin.cmd_collection, FakeEvent(message)
+            )
+            self.assertIn("卡池序号需为 1-2", text, message)
+
     async def test_collection_splits_long_rarity_nodes(self):
         self.register_points()
         pool = await self.setup_pool(single=0)
