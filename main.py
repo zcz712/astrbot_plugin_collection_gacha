@@ -93,10 +93,11 @@ AT_NICK_RE = re.compile(r"[@＠][^@＠\s]*[\(（](\d{5,16})[\)）]")
 AT_DIGIT_RE = re.compile(r"[@＠](\d{5,16})")
 
 USAGE = (
-    "🎴 用法：抽卡 [卡池] [次数]\n"
-    "次数 1-10，不写默认 1 次；只有一个开放卡池时可以不写卡池名。"
+    "🎴 用法：抽卡 卡池序号 [次数]\n"
+    "序号见「卡池」指令；次数 1-10，不写默认 1 次；"
+    "只有一个开放卡池时可省略序号。"
 )
-DRAW_HINT = f"抽卡 [卡池] [次数]，可一次连抽 1-{MAX_DRAW_TIMES} 次"
+DRAW_HINT = f"抽卡 卡池序号 [次数]，可一次连抽 1-{MAX_DRAW_TIMES} 次"
 
 
 class DrawOutcome:
@@ -378,17 +379,32 @@ class CollectionGachaPlugin(Star):
 
     @filter.command("抽卡")
     async def cmd_draw(self, event: AstrMessageEvent):
-        """在开放的卡池里抽卡：抽卡 [卡池] [次数]，次数 1-10。"""
+        """在开放的卡池里抽卡：抽卡 卡池序号 [次数]，次数 1-10。"""
         payload = self._payload(event, ("抽卡",))
-        tokens: set[str] = set()
-        for pool in await self._store.list_pools():
-            tokens.add(str(pool["key"]))
-            tokens.add(str(pool["name"]))
-        pool_token, times, error = parse_draw_args(payload.split(), tokens)
+        open_pools = await self._store.list_pools(only_open=True)
+        if not open_pools:
+            yield event.plain_result("当前没有开放中的卡池，敬请期待。")
+            return
+        pool_index, times, error = parse_draw_args(
+            payload.split(), len(open_pools)
+        )
         if error:
             yield event.plain_result(error)
             return
-        outcome = await self._perform_draw(event, pool_token, times or 1)
+        if pool_index == 0:
+            if len(open_pools) > 1:
+                listing = "\n".join(
+                    f"{index}. {pool['name']} · 单抽 {pool['single_cost']} 积分"
+                    for index, pool in enumerate(open_pools, start=1)
+                )
+                yield event.plain_result(
+                    f"有多个开放卡池，请指定序号：\n{listing}\n{USAGE}"
+                )
+                return
+            pool_index = 1
+        outcome = await self._perform_draw(
+            event, open_pools[pool_index - 1], times or 1
+        )
         if outcome.error:
             yield event.plain_result(outcome.error)
             return
@@ -587,22 +603,10 @@ class CollectionGachaPlugin(Star):
     # 抽卡核心
     # ------------------------------------------------------------------
     async def _perform_draw(
-        self, event: AstrMessageEvent, pool_token: str, times: int
+        self, event: AstrMessageEvent, pool: dict[str, Any], times: int
     ) -> DrawOutcome:
-        """执行一次抽卡指令；失败时返回带 ``error`` 的结果，不直接发消息。"""
+        """在指定卡池执行一次抽卡；失败时返回带 ``error`` 的结果，不直接发消息。"""
         key = self._user_key(event)
-        pool = await self._resolve_pool(pool_token)
-        if pool is None:
-            open_pools = await self._store.list_pools(only_open=True)
-            if not open_pools:
-                return DrawOutcome(error="当前没有开放中的卡池。")
-            names = "、".join(item["name"] for item in open_pools)
-            if pool_token:
-                return DrawOutcome(
-                    error=f"没有找到卡池「{pool_token}」。开放中的卡池：{names}"
-                )
-            return DrawOutcome(error=f"有多个开放卡池，请指定：{names}\n{USAGE}")
-
         if pool["status"] != POOL_OPEN:
             return DrawOutcome(
                 error=f"卡池「{pool['name']}」当前未开放，请稍后再试。"

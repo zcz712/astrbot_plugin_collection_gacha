@@ -178,43 +178,51 @@ class PriceTests(unittest.TestCase):
 
 
 class ParseDrawArgsTests(unittest.TestCase):
-    POOLS = {"洛天依收藏集", "luotianyi", "测试池", "12306"}
+    POOL_COUNT = 3
 
-    def test_empty_words_defaults_to_once(self):
-        token, times, error = parse_draw_args([], self.POOLS)
-        self.assertEqual((token, times, error), ("", 0, ""))
+    def test_no_words_means_unspecified(self):
+        self.assertEqual(parse_draw_args([], self.POOL_COUNT), (0, 0, ""))
 
-    def test_pool_and_times_in_any_order(self):
-        token, times, error = parse_draw_args(["洛天依收藏集", "5"], self.POOLS)
-        self.assertEqual((token, times, error), ("洛天依收藏集", 5, ""))
-        token, times, error = parse_draw_args(["5", "洛天依收藏集"], self.POOLS)
-        self.assertEqual((token, times, error), ("洛天依收藏集", 5, ""))
+    def test_single_number_is_pool_index(self):
+        self.assertEqual(parse_draw_args(["1"], self.POOL_COUNT), (1, 0, ""))
+        self.assertEqual(parse_draw_args(["3"], self.POOL_COUNT), (3, 0, ""))
 
-    def test_times_only(self):
-        token, times, error = parse_draw_args(["10"], self.POOLS)
-        self.assertEqual((token, times, error), ("", 10, ""))
-
-    def test_digit_pool_key_is_pool(self):
-        token, times, error = parse_draw_args(["12306"], self.POOLS)
-        self.assertEqual((token, times, error), ("12306", 0, ""))
-        token, times, error = parse_draw_args(["12306", "3"], self.POOLS)
-        self.assertEqual((token, times, error), ("12306", 3, ""))
-
-    def test_out_of_range_times_rejected(self):
-        token, times, error = parse_draw_args(["11"], self.POOLS)
-        self.assertEqual((token, times, error), ("", 0, "抽卡次数需为 1-10 的整数。"))
-        token, times, error = parse_draw_args(["0"], self.POOLS)
-        self.assertEqual(error, "抽卡次数需为 1-10 的整数。")
-
-    def test_second_times_rejected(self):
-        token, times, error = parse_draw_args(["3", "5"], self.POOLS)
+    def test_pair_is_index_and_times(self):
+        self.assertEqual(parse_draw_args(["1", "5"], self.POOL_COUNT), (1, 5, ""))
         self.assertEqual(
-            (token, times, error), ("", 0, "抽卡次数只能指定一次（1-10）。")
+            parse_draw_args(["3", "10"], self.POOL_COUNT), (3, 10, "")
         )
 
-    def test_multiword_pool_name_joined(self):
-        token, times, error = parse_draw_args(["星", "空", "2"], set())
-        self.assertEqual((token, times, error), ("星 空", 2, ""))
+    def test_index_out_of_range(self):
+        index, times, error = parse_draw_args(["5"], self.POOL_COUNT)
+        self.assertEqual((index, times), (5, 0))
+        self.assertIn("卡池序号需为 1-3", error)
+        self.assertIn("多次抽卡格式", error)
+        _, _, error = parse_draw_args(["0"], self.POOL_COUNT)
+        self.assertIn("卡池序号需为 1-3", error)
+        _, _, error = parse_draw_args(["9", "2"], self.POOL_COUNT)
+        self.assertIn("卡池序号需为 1-3", error)
+
+    def test_times_out_of_range(self):
+        _, _, error = parse_draw_args(["1", "11"], self.POOL_COUNT)
+        self.assertEqual(error, "抽卡次数需为 1-10 的整数。")
+        _, _, error = parse_draw_args(["1", "0"], self.POOL_COUNT)
+        self.assertEqual(error, "抽卡次数需为 1-10 的整数。")
+
+    def test_non_digit_word_rejected(self):
+        _, _, error = parse_draw_args(["洛天依"], self.POOL_COUNT)
+        self.assertIn("请使用「卡池」查看卡池序号", error)
+        _, _, error = parse_draw_args(["1", "十"], self.POOL_COUNT)
+        self.assertIn("请使用「卡池」查看卡池序号", error)
+
+    def test_too_many_words_rejected(self):
+        _, _, error = parse_draw_args(["1", "2", "3"], self.POOL_COUNT)
+        self.assertIn("参数过多", error)
+
+    def test_single_pool_boundary(self):
+        self.assertEqual(parse_draw_args(["1"], 1), (1, 0, ""))
+        _, _, error = parse_draw_args(["2"], 1)
+        self.assertIn("卡池序号需为 1-1", error)
 
     def test_max_draw_times_constant(self):
         self.assertEqual(MAX_DRAW_TIMES, 10)

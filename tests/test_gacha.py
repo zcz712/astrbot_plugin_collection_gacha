@@ -307,14 +307,14 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def test_draw_rejects_closed_pool(self):
         self.register_points()
-        await self.setup_pool(open_pool=False)
-        text, _ = await self.run_cmd(
-            self.plugin.cmd_draw, FakeEvent("抽卡 测试池")
-        )
-        self.assertIn("未开放", text)
-        # 无 token 时提示当前没有开放卡池
-        text, _ = await self.run_cmd(self.plugin.cmd_draw, FakeEvent("抽卡"))
-        self.assertIn("没有开放中的卡池", text)
+        pool = await self.setup_pool(open_pool=False)
+        # 关闭的池不在开放列表里，无法通过序号指定
+        for message in ("抽卡", "抽卡 1"):
+            text, _ = await self.run_cmd(self.plugin.cmd_draw, FakeEvent(message))
+            self.assertIn("没有开放中的卡池", text, message)
+        await self.plugin.store.update_pool(pool["id"], status="open")
+        text, _ = await self.run_cmd(self.plugin.cmd_draw, FakeEvent("抽卡 1"))
+        self.assertIn("NEW", text)
 
     async def test_draw_blocked_user(self):
         fake = self.register_points()
@@ -349,21 +349,36 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_times_rejected(self):
         self.register_points()
         await self.setup_pool()
-        for message in ("抽卡 11", "抽卡 0", "抽卡 999"):
+        for message in ("抽卡 1 11", "抽卡 1 0", "抽卡 1 999"):
             text, _ = await self.run_cmd(
                 self.plugin.cmd_draw, FakeEvent(message)
             )
             self.assertIn("1-10", text, message)
-        text, _ = await self.run_cmd(self.plugin.cmd_draw, FakeEvent("抽卡 3 5"))
-        self.assertIn("只能指定一次", text)
 
-    async def test_old_ten_draw_syntax_not_a_pool(self):
+    async def test_invalid_pool_index(self):
+        self.register_points()
+        await self.setup_pool()
+        for message in ("抽卡 2", "抽卡 0", "抽卡 999", "抽卡 3 5"):
+            text, _ = await self.run_cmd(
+                self.plugin.cmd_draw, FakeEvent(message)
+            )
+            self.assertIn("卡池序号需为 1-1", text, message)
+        text, _ = await self.run_cmd(
+            self.plugin.cmd_draw, FakeEvent("抽卡 测试池")
+        )
+        self.assertIn("请使用「卡池」查看卡池序号", text)
+        text, _ = await self.run_cmd(
+            self.plugin.cmd_draw, FakeEvent("抽卡 1 2 3")
+        )
+        self.assertIn("参数过多", text)
+
+    async def test_pool_name_no_longer_supported(self):
         self.register_points()
         await self.setup_pool()
         text, _ = await self.run_cmd(
             self.plugin.cmd_draw, FakeEvent("抽卡 测试池 十连")
         )
-        self.assertIn("没有找到卡池「测试池 十连」", text)
+        self.assertIn("请使用「卡池」查看卡池序号", text)
 
     # ------------------------------------------------------------------
     # 抽卡成功与计费
@@ -407,7 +422,7 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_count_draw_sends_record_and_charges(self):
         fake = self.register_points(points=1000)
         await self.setup_pool(single=10)
-        event = FakeEvent("抽卡 10")
+        event = FakeEvent("抽卡 1 10")
         text, images = await self.run_cmd(self.plugin.cmd_draw, event)
         # 多抽走聊天记录：没有普通文本，全部内容在转发节点里
         self.assertEqual(text, "")
@@ -438,7 +453,7 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_draw_five_times_charges_five_singles(self):
         fake = self.register_points(points=1000)
         await self.setup_pool(single=10)
-        event = FakeEvent("抽卡 测试池 5")
+        event = FakeEvent("抽卡 1 5")
         text, _ = await self.run_cmd(self.plugin.cmd_draw, event)
         self.assertEqual(text, "")
         nodes = record_nodes(event)
@@ -458,25 +473,12 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bag["total"], 5)
         self.assertEqual(fake.users["aiocqhttp:10001"]["points"], 950)
 
-    async def test_times_and_pool_in_any_order(self):
-        self.register_points(points=1000)
-        await self.setup_pool(single=10)
-        event = FakeEvent("抽卡 5 测试池")
-        await self.run_cmd(self.plugin.cmd_draw, event)
-        nodes = record_nodes(event)
-        self.assertEqual(len(nodes), 5)
-        self.assertEqual(nodes[0].name, main.RECORD_SENDER)
-        first_body = "\n".join(
-            getattr(component, "text", "") for component in nodes[0].content
-        )
-        self.assertTrue(first_body.startswith("🎴「测试池」5 连抽"), first_body)
-
     async def test_count_draw_falls_back_when_send_fails(self):
         plugin = self.new_plugin(image_send_mode="best")
         self.register_points(points=1000)
         await self.setup_pool(image="images/demo/card.png")
         self._touch_image("images/demo/card.png")
-        event = FakeEvent("抽卡 10", send_fail=True)
+        event = FakeEvent("抽卡 1 10", send_fail=True)
         text, images = await self.run_cmd(plugin.cmd_draw, event)
         # 聊天记录发送失败 → 回退为文本 + 图片
         self.assertIn("10 连抽结果", text)
@@ -493,7 +495,7 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("抽得太快", text)
         self.assertEqual(fake.reserve_calls, 1)
 
-    async def test_draw_by_pool_name_token(self):
+    async def test_draw_second_pool_by_index(self):
         self.register_points()
         await self.setup_pool()
         await self.plugin.store.create_pool("other", "另一个池")
@@ -501,9 +503,9 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
             (await self.plugin.store.get_pool("other"))["id"], status="open"
         )
         text, _ = await self.run_cmd(
-            self.plugin.cmd_draw, FakeEvent("抽卡 另一个池 1")
+            self.plugin.cmd_draw, FakeEvent("抽卡 2 1")
         )
-        # 另一个池没有可抽取的藏品 → 抽卡失败并退回积分
+        # 另一个池（序号 2）没有可抽取的藏品 → 抽卡失败并退回积分
         self.assertIn("还没有可抽取的藏品", text)
         self.assertIn("积分已退回", text)
 
@@ -762,8 +764,8 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_bag_record_and_paging(self):
         self.register_points(points=100)
         await self.setup_pool(single=0)
-        await self.run_cmd(self.plugin.cmd_draw, FakeEvent("抽卡 10"))
-        await self.run_cmd(self.plugin.cmd_draw, FakeEvent("抽卡 10"))
+        await self.run_cmd(self.plugin.cmd_draw, FakeEvent("抽卡 1 10"))
+        await self.run_cmd(self.plugin.cmd_draw, FakeEvent("抽卡 1 10"))
         event = FakeEvent("背包")
         text, _ = await self.run_cmd(self.plugin.cmd_bag, event)
         self.assertEqual(text, "")
@@ -919,7 +921,7 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         self.register_points(points=1000)
         await self.setup_pool(image="images/demo/card.png")
         self._touch_image("images/demo/card.png")
-        event = FakeEvent("抽卡 10")
+        event = FakeEvent("抽卡 1 10")
         await self.run_cmd(plugin.cmd_draw, event)
         nodes = record_nodes(event)
         self.assertEqual(len(nodes), 10)  # 每张卡一个节点
@@ -942,7 +944,7 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         self.register_points(points=1000)
         await self.setup_pool(image="images/demo/card.png")
         self._touch_image("images/demo/card.png")
-        event = FakeEvent("抽卡 10")
+        event = FakeEvent("抽卡 1 10")
         await self.run_cmd(plugin.cmd_draw, event)
         # 每个节点：文字 + 图片交替
         self.assertEqual(len(record_nodes(event)), 10)
@@ -956,7 +958,7 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
         plugin = self.new_plugin(image_send_mode="none")
         self.register_points(points=1000)
         await self.setup_pool(image="images/demo/card.png")
-        event = FakeEvent("抽卡 10")
+        event = FakeEvent("抽卡 1 10")
         await self.run_cmd(plugin.cmd_draw, event)
         self.assertEqual(len(record_nodes(event)), 10)
         self.assertEqual(record_images(event), [])

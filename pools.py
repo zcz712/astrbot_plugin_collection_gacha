@@ -118,33 +118,40 @@ def draw_cost(pool: dict[str, Any], times: int) -> int:
     return int(pool.get("single_cost") or 0) * max(1, int(times))
 
 
-def parse_draw_args(
-    words: list[str], pool_tokens: set[str] | None = None
-) -> tuple[str, int, str]:
-    """解析「抽卡 [卡池] [次数]」的参数词。
+def parse_draw_args(words: list[str], pool_count: int) -> tuple[int, int, str]:
+    """解析「抽卡 卡池序号 [次数]」。
 
-    1-10 的整数视为次数（只能出现一次）；其余纯数字词若不是已知卡池标识，
-    视为非法次数；非数字词拼成卡池名（空格分隔，交由卡池解析器做前缀匹配）。
+    - 一个数字：卡池序号，抽 1 次；
+    - 两个数字：卡池序号 + 次数（固定顺序）；
+    - 无数字：仅一个开放卡池时可用（序号返回 0，由调用方落到该池）；
+    - 含非数字词、超过两个数字、序号或次数越界时返回错误信息。
 
-    返回 ``(卡池token, 次数, 错误信息)``；次数为 0 表示未指定（默认抽 1 次）。
+    返回 ``(卡池序号, 次数, 错误信息)``；序号为 0 表示未指定。
     """
-    tokens = {token for token in (pool_tokens or ()) if token}
-    pool_words: list[str] = []
-    times = 0
-    for word in words:
-        if word.isdigit():
-            number = int(word)
-            if 1 <= number <= MAX_DRAW_TIMES:
-                if times:
-                    return "", 0, f"抽卡次数只能指定一次（1-{MAX_DRAW_TIMES}）。"
-                times = number
-                continue
-            if word in tokens:
-                pool_words.append(word)
-                continue
-            return "", 0, f"抽卡次数需为 1-{MAX_DRAW_TIMES} 的整数。"
-        pool_words.append(word)
-    return " ".join(pool_words), times, ""
+    if any(not word.isdigit() for word in words):
+        return 0, 0, (
+            "请使用「卡池」查看卡池序号。"
+            f"格式：抽卡 卡池序号 [次数]，次数 1-{MAX_DRAW_TIMES}。"
+        )
+    if len(words) > 2:
+        return 0, 0, "参数过多。格式：抽卡 卡池序号 [次数]"
+    numbers = [int(word) for word in words]
+    if not numbers:
+        return 0, 0, ""
+    if len(numbers) == 1:
+        index = numbers[0]
+        if 1 <= index <= pool_count:
+            return index, 0, ""
+        return index, 0, (
+            f"卡池序号需为 1-{pool_count}（见「卡池」指令）。"
+            "多次抽卡格式：抽卡 卡池序号 次数。"
+        )
+    index, times = numbers
+    if not 1 <= index <= pool_count:
+        return index, times, f"卡池序号需为 1-{pool_count}（见「卡池」指令）。"
+    if not 1 <= times <= MAX_DRAW_TIMES:
+        return index, times, f"抽卡次数需为 1-{MAX_DRAW_TIMES} 的整数。"
+    return index, times, ""
 
 
 def probability_table(grouped: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:

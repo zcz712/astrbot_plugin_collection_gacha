@@ -246,7 +246,7 @@ class GachaPointsIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_count_draw_deducts_points_times_count(self):
         points, gacha = await self.build_plugins(points=100)
-        event = FakeEvent("抽卡 3")
+        event = FakeEvent("抽卡 1 3")
         texts = await collect(gacha.cmd_draw, event)
         # 多抽通过聊天记录发送，不走普通文本
         self.assertEqual(texts, [])
