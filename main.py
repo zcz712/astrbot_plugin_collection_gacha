@@ -45,7 +45,6 @@ try:  # 正常安装时，AstrBot 以 data.plugins.<插件名>.main 的方式导
         GachaValidationError,
         draw_cost,
         parse_draw_args,
-        probability_table,
         roll,
     )
     from .store import (
@@ -68,7 +67,6 @@ except ImportError:  # 测试环境直接以顶层模块导入
         GachaValidationError,
         draw_cost,
         parse_draw_args,
-        probability_table,
         roll,
     )
     from store import (
@@ -347,72 +345,36 @@ class CollectionGachaPlugin(Star):
     # ------------------------------------------------------------------
     @filter.command("卡池")
     async def cmd_pools(self, event: AstrMessageEvent):
-        """列出开放中的卡池、价格与概率公示。"""
+        """列出开放中的卡池与单抽价格。"""
         pools = await self._store.list_pools(only_open=True)
         if not pools:
             yield event.plain_result("当前没有开放中的卡池，敬请期待。")
             return
-        cards = []
-        for pool in pools:
-            grouped = await self._store.drawables(pool["id"])
-            cards.append((pool, probability_table(grouped)))
-        nodes = self._pool_nodes(cards)
+        nodes = self._pool_nodes(pools)
         if await self._send_record(event, nodes):
             return
-        yield event.plain_result(self._pools_text(cards))
-
-    @staticmethod
-    def _pool_chance_lines(table: list[dict[str, Any]]) -> list[str]:
-        """概率公示与顶级藏品两行；没有可抽藏品时给出提示。"""
-        if not table:
-            return ["（该卡池还没有可抽取的藏品）"]
-        return [
-            "概率："
-            + "、".join(
-                f"{rarity['name']} {rarity['share'] * 100:.1f}%" for rarity in table
-            ),
-            "顶级藏品："
-            + "、".join(entry["name"] for entry in table[0]["items"][:3]),
-        ]
+        yield event.plain_result(self._pools_text(pools))
 
     def _pool_nodes(
-        self, cards: list[tuple[dict[str, Any], list[dict[str, Any]]]]
+        self, pools: list[dict[str, Any]]
     ) -> list[tuple[str, str, tuple]]:
-        """卡池列表的聊天记录节点：首节点目录，之后每个卡池一个节点。"""
+        """/卡池 的聊天记录：单个目录节点，每行一个开放卡池。"""
         index_lines = [
             f"{index}. {pool['name']} · 单抽 {pool['single_cost']} 积分"
-            for index, (pool, _) in enumerate(cards, start=1)
+            for index, pool in enumerate(pools, start=1)
         ]
-        head_body = "\n".join(
-            [f"当前开放 {len(cards)} 个卡池", *index_lines, DRAW_HINT]
+        body = "\n".join(
+            [f"当前开放 {len(pools)} 个卡池", *index_lines, DRAW_HINT]
         )
-        nodes: list[tuple[str, str, tuple]] = [("🎰卡池", head_body, ())]
-        for pool, table in cards:
-            lines = [
-                f"标识 {pool['key']}",
-                f"单抽 {pool['single_cost']} 积分",
-            ]
-            if pool.get("description"):
-                lines.append(str(pool["description"]))
-            lines.extend(self._pool_chance_lines(table))
-            nodes.append((str(pool["name"]), "\n".join(lines), ()))
-        return nodes
+        return [("🎰卡池", body, ())]
 
-    def _pools_text(
-        self, cards: list[tuple[dict[str, Any], list[dict[str, Any]]]]
-    ) -> str:
-        """卡池列表的纯文本回退。"""
-        blocks = []
-        for pool, table in cards:
-            lines = [
-                f"🎰 {pool['name']}（{pool['key']}）",
-                f"单抽 {pool['single_cost']} 积分",
-            ]
-            if pool.get("description"):
-                lines.append(str(pool["description"]))
-            lines.extend(self._pool_chance_lines(table))
-            blocks.append("\n".join(lines))
-        return "\n——————\n".join(blocks) + f"\n{DRAW_HINT}"
+    def _pools_text(self, pools: list[dict[str, Any]]) -> str:
+        """/卡池 的纯文本回退（与聊天记录同内容）。"""
+        lines = [f"🎰卡池（当前开放 {len(pools)} 个）"]
+        for index, pool in enumerate(pools, start=1):
+            lines.append(f"{index}. {pool['name']} · 单抽 {pool['single_cost']} 积分")
+        lines.append(DRAW_HINT)
+        return "\n".join(lines)
 
     @filter.command("抽卡")
     async def cmd_draw(self, event: AstrMessageEvent):

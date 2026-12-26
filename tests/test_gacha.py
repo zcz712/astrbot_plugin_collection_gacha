@@ -683,25 +683,42 @@ class GachaTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_pools_record_and_fallback(self):
         self.register_points()
         await self.setup_pool(single=15)
-        # QQ 平台：聊天记录
+        # QQ 平台：聊天记录，仅一个目录节点
+        event = FakeEvent("卡池")
+        text, _ = await self.run_cmd(self.plugin.cmd_pools, event)
+        self.assertEqual(text, "")
+        nodes = record_nodes(event)
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0].name, main.RECORD_SENDER)
+        body = "\n".join(
+            getattr(component, "text", "") for component in nodes[0].content
+        )
+        self.assertTrue(body.startswith("🎰卡池"), body)
+        self.assertIn("当前开放 1 个卡池", body)
+        self.assertIn("1. 测试池 · 单抽 15 积分", body)
+        self.assertIn("可一次连抽 1-10 次", body)
+        # 非 QQ 平台：文本回退（同内容）
+        text, _ = await self.run_cmd(
+            self.plugin.cmd_pools, FakeEvent("卡池", platform="webchat")
+        )
+        self.assertIn("🎰卡池（当前开放 1 个）", text)
+        self.assertIn("1. 测试池 · 单抽 15 积分", text)
+        self.assertIn("可一次连抽 1-10 次", text)
+
+    async def test_pools_lists_multiple_open_pools(self):
+        self.register_points()
+        await self.setup_pool(single=15)
+        await self.plugin.store.create_pool("demo2", "测试池二", single_cost=20)
+        await self.plugin.store.update_pool(
+            (await self.plugin.store.get_pool("demo2"))["id"], status="open"
+        )
         event = FakeEvent("卡池")
         text, _ = await self.run_cmd(self.plugin.cmd_pools, event)
         self.assertEqual(text, "")
         record = record_text(event)
-        self.assertIn("🎰卡池", record)
-        self.assertIn("当前开放 1 个卡池", record)
+        self.assertIn("当前开放 2 个卡池", record)
         self.assertIn("1. 测试池 · 单抽 15 积分", record)
-        self.assertIn("可一次连抽 1-10 次", record)
-        self.assertIn("标识 demo", record)
-        self.assertIn("概率：", record)
-        # 非 QQ 平台：文本回退
-        text, _ = await self.run_cmd(
-            self.plugin.cmd_pools, FakeEvent("卡池", platform="webchat")
-        )
-        self.assertIn("🎰 测试池（demo）", text)
-        self.assertIn("单抽 15 积分", text)
-        self.assertIn("概率：", text)
-        self.assertIn("可一次连抽 1-10 次", text)
+        self.assertIn("2. 测试池二 · 单抽 20 积分", record)
 
     async def test_pools_empty_when_all_closed(self):
         await self.setup_pool(open_pool=False)
